@@ -146,6 +146,7 @@ static inline void hmm_vma_walk_pte_unmap(struct hmm_vma_walk *hmm_vma_walk,
 					  pte_t *ptep)
 {
 	if (hmm_vma_walk->ptelocked) {
+		lazy_mmu_mode_disable();
 		pte_unmap_unlock(ptep, hmm_vma_walk->ptl);
 		hmm_vma_walk->ptelocked = false;
 	} else {
@@ -1699,8 +1700,10 @@ again:
 
 	if (minfo) {
 		ptep = pte_offset_map_lock(mm, pmdp, addr, &hmm_vma_walk->ptl);
-		if (ptep)
+		if (ptep) {
+			lazy_mmu_mode_enable();
 			hmm_vma_walk->ptelocked = true;
+		}
 	} else {
 		ptep = pte_offset_map(pmdp, addr);
 	}
@@ -1741,6 +1744,7 @@ retry:
 						   &hmm_vma_walk->ptl);
 			if (!ptep)
 				goto again;
+			lazy_mmu_mode_enable();
 			hmm_vma_walk->ptelocked = true;
 			goto retry;
 		}
