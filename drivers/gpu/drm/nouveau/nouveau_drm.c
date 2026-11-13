@@ -594,8 +594,9 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	}
 
 	nouveau_led_fini(dev);
-	nouveau_dmem_fini(drm);
+	/* Stop the fault worker before its device memory goes, as on suspend */
 	nouveau_svm_fini(drm);
+	nouveau_dmem_fini(drm);
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
