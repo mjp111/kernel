@@ -40,6 +40,7 @@
 #include <linux/hmm.h>
 #include <linux/memremap.h>
 #include <linux/migrate.h>
+#include <linux/jiffies.h>
 
 /*
  * FIXME: this is ugly right now we are using TTM to allocate vram and we pin
@@ -95,8 +96,8 @@ struct nouveau_dmem_dma_info {
 };
 
 /*
- * The fence for the copy is emitted after the lock is dropped, by
- * nouveau_fence_new(): a TTM move queued in between only delays it.
+ * The fence for the copy is emitted after the lock is dropped: a TTM move
+ * queued in between only delays it.
  */
 static int nouveau_dmem_copy(struct nouveau_drm *drm, u64 npages,
 			     enum nouveau_aper dst_aper, u64 dst_addr,
@@ -181,6 +182,81 @@ static void nouveau_dmem_fence_done(struct nouveau_fence **fence)
 	}
 }
 
+/*
+ * Poll the copy fence instead of the lazy (interrupt-driven) wait: the
+ * completion IRQ is randomly missed on this hardware, and the lazy wait then
+ * runs into its timeout. Poll gently, a jiffy at a time: a tighter interval
+ * (usleep_range()) and a hybrid that waits for the interrupt first and polls
+ * after a miss were both found on hardware to regress to the timeout.
+ *
+ * This deliberately costs at least a jiffy per CPU fault on device memory,
+ * which bounds the read-back rate: the experimental SVM support needs the
+ * read-back to be correct and not to hang, more than to be fast. The missed
+ * interrupt itself concerns every fence waiter and isn't addressed here. The
+ * deadline is the fence's own timeout, as for nouveau_fence_wait(), well
+ * beyond any copy time: it only catches a copy that won't complete.
+ *
+ * A fence signaled with an error, as a channel kill does to its pending
+ * fences, doesn't confirm the copy.
+ *
+ * Returns 0 on completion, -EBUSY on timeout, -EIO if the fence signaled
+ * with an error. Consumes the fence reference.
+ */
+static int nouveau_dmem_fence_poll(struct nouveau_fence **fence)
+{
+	int ret = 0;
+
+	while (!nouveau_fence_done(*fence)) {
+		if (time_after(jiffies, (*fence)->timeout)) {
+			ret = -EBUSY;
+			break;
+		}
+		schedule_timeout_uninterruptible(msecs_to_jiffies(1));
+	}
+	if (!ret && dma_fence_get_status(&(*fence)->base) < 0)
+		ret = -EIO;
+	nouveau_fence_unref(fence);
+
+	return ret;
+}
+
+/*
+ * The copy could not be confirmed (no fence, timeout, or a fence signaled with
+ * an error): don't migrate, so finalize restores the original ptes and the
+ * source stays valid. The copy engine may still be writing the destination,
+ * and there is no telling when it stops, so keep the destination folios: take
+ * them out of dst[], so that migrate_vma_pages() doesn't migrate those entries
+ * and finalize doesn't free them, and keep their allocation reference. The
+ * caller skips the DMA unmap. Only the destination is written by the copy;
+ * the source is restored and stays in use.
+ *
+ * This is rare: the copy didn't complete within the deadline; with the polled
+ * fence it wasn't seen in testing. Leaking is the safe choice then: the engine
+ * may still write the destination, and no completion signal can be relied on
+ * to free it. The leaked destination stays allocated with its DMA mapping.
+ * Each abort first stalls its fault for the whole deadline, so the leak grows
+ * only as fast as those stalls. A fence that can't be emitted means the
+ * channel stalled between the copy and its fence; a later copy on it fails
+ * before it is queued and frees its destination. Freeing the destination once
+ * its copy completes is left for later.
+ */
+static void nouveau_dmem_migrate_abort(struct nouveau_drm *drm,
+				       struct migrate_vma *args)
+{
+	unsigned long i;
+
+	for (i = 0; i < args->npages; i++) {
+		struct page *dpage = migrate_pfn_to_page(args->dst[i]);
+
+		if (dpage) {
+			folio_unlock(page_folio(dpage));
+			args->dst[i] = 0;
+		}
+	}
+	NV_ERROR_ONCE(drm, "svm: copy not confirmed, migration aborted\n");
+}
+
+
 static int nouveau_dmem_copy_folio(struct nouveau_drm *drm,
 				   struct folio *sfolio, struct folio *dfolio,
 				   struct nouveau_dmem_dma_info *dma_info)
@@ -213,11 +289,11 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 {
 	struct nouveau_drm *drm = page_to_drm(vmf->page);
 	struct nouveau_dmem *dmem = drm->dmem;
-	struct nouveau_fence *fence;
+	struct nouveau_fence *fence = NULL;
 	struct nouveau_svmm *svmm;
 	struct page *dpage;
 	vm_fault_t ret = 0;
-	int err;
+	int err, fret = 0;
 	struct migrate_vma args = {
 		.vma		= vmf->vma,
 		.pgmap_owner	= drm->dev,
@@ -262,10 +338,24 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	 * than just one page on CPU fault. When such fault happens it is very
 	 * likely that more surrounding page will CPU fault too.
 	 */
-	if (migrate_vma_setup(&args) < 0)
-		return VM_FAULT_SIGBUS;
+	if (migrate_vma_setup(&args) < 0) {
+		ret = VM_FAULT_SIGBUS;
+		goto err;
+	}
 	if (!args.cpages)
-		return 0;
+		goto done;
+
+	/* Don't queue a copy on a dead channel: it could only be aborted */
+	if (atomic_read(&dmem->migrate.chan->killed)) {
+		ret = VM_FAULT_SIGBUS;
+		goto done;
+	}
+
+	/* Allocated before the copy is queued: no allocation can fail after */
+	if (nouveau_fence_create(&fence, dmem->migrate.chan)) {
+		ret = VM_FAULT_OOM;
+		goto done;
+	}
 
 	if (order)
 		dpage = folio_page(vma_alloc_folio(GFP_HIGHUSER | __GFP_ZERO,
@@ -274,6 +364,7 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 		dpage = alloc_page_vma(GFP_HIGHUSER | __GFP_ZERO, vmf->vma,
 					vmf->address);
 	if (!dpage) {
+		kfree(fence);	/* not emitted: not yet a dma_fence */
 		ret = VM_FAULT_OOM;
 		goto done;
 	}
@@ -289,15 +380,38 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	err = nouveau_dmem_copy_folio(drm, sfolio, dfolio, &dma_info);
 	mutex_unlock(&svmm->mutex);
 	if (err) {
+		kfree(fence);	/* not emitted */
+		/*
+		 * Nothing was copied: free the destination, so that finalize
+		 * restores the device private pte instead of mapping it.
+		 */
+		folio_unlock(dfolio);
+		args.dst[0] = 0;
+		folio_put(dfolio);
 		ret = VM_FAULT_SIGBUS;
 		goto done;
 	}
 
-	nouveau_fence_new(&fence, dmem->migrate.chan);
+	/*
+	 * Commit the migration only once the copy is confirmed. Without a
+	 * fence the copy can't be confirmed: treat it as failed.
+	 */
+	mutex_lock(&drm->ttm.chan_lock);
+	fret = nouveau_fence_emit(fence);
+	mutex_unlock(&drm->ttm.chan_lock);
+	if (fret)
+		nouveau_fence_unref(&fence);
+	if (!fret)
+		fret = nouveau_dmem_fence_poll(&fence);
+	if (fret) {
+		/* finalize restores the device private pte, data intact */
+		nouveau_dmem_migrate_abort(drm, &args);
+		ret = VM_FAULT_SIGBUS;
+	} else {
+		dma_unmap_page(drm->dev->dev, dma_info.dma_addr, dma_info.size,
+			       DMA_BIDIRECTIONAL);
+	}
 	migrate_vma_pages(&args);
-	nouveau_dmem_fence_done(&fence);
-	dma_unmap_page(drm->dev->dev, dma_info.dma_addr, dma_info.size,
-				DMA_BIDIRECTIONAL);
 done:
 	migrate_vma_finalize(&args);
 err:
