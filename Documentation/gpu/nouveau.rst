@@ -30,3 +30,14 @@ GSP Support
 
 .. kernel-doc:: drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
    :doc: GSP message handling policy
+
+SVM migrate on fault
+--------------------
+
+With the experimental shared virtual memory support
+(``CONFIG_DRM_NOUVEAU_SVM``), the ``nouveau.svm_migrate_on_fault`` module
+parameter (default off) selects a lazy migration policy: system memory is
+migrated to VRAM when the GPU faults on it, in the same page table walk
+that resolves the fault. ``SVM_BIND`` then doesn't migrate the bound range
+up front, and pages the GPU already maps in system memory stay there until
+they fault again. A page that can't be migrated is mapped in place.
