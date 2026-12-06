@@ -294,7 +294,6 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	struct nouveau_drm *drm = page_to_drm(vmf->page);
 	struct nouveau_dmem *dmem = drm->dmem;
 	struct nouveau_fence *fence = NULL;
-	struct nouveau_svmm *svmm;
 	struct page *dpage;
 	vm_fault_t ret = 0;
 	int err, fret = 0;
@@ -378,11 +377,8 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 		args.dst[0] |= MIGRATE_PFN_COMPOUND;
 	dfolio = page_folio(dpage);
 
-	svmm = folio_zone_device_data(sfolio);
-	mutex_lock(&svmm->mutex);
-	nouveau_svmm_invalidate(svmm, args.start, args.end);
+	/* migrate_vma_setup()'s MIGRATE invalidation unmapped it from the GPU */
 	err = nouveau_dmem_copy_folio(drm, sfolio, dfolio, &dma_info);
-	mutex_unlock(&svmm->mutex);
 	if (err) {
 		kfree(fence);	/* not emitted */
 		/*
@@ -433,7 +429,6 @@ static void nouveau_dmem_folio_split(struct folio *head, struct folio *tail)
 		return;
 	tail->pgmap = head->pgmap;
 	tail->mapping = head->mapping;
-	folio_set_zone_device_data(tail, folio_zone_device_data(head));
 
 	/*
 	 * The split hands out a new independently-freeable folio that will
@@ -886,7 +881,7 @@ nouveau_dmem_init(struct nouveau_drm *drm)
 }
 
 static unsigned long nouveau_dmem_migrate_copy_one(struct nouveau_drm *drm,
-		struct nouveau_svmm *svmm, unsigned long src,
+		unsigned long src,
 		struct nouveau_dmem_dma_info *dma_info, u64 *pfn)
 {
 	struct device *dev = drm->dev->dev;
@@ -922,7 +917,6 @@ static unsigned long nouveau_dmem_migrate_copy_one(struct nouveau_drm *drm,
 			goto out_free_page;
 	}
 
-	dpage->zone_device_data = svmm;
 	*pfn = NVIF_VMM_PFNMAP_V0_V | NVIF_VMM_PFNMAP_V0_VRAM |
 		((paddr >> PAGE_SHIFT) << NVIF_VMM_PFNMAP_V0_ADDR_SHIFT);
 	if (src & MIGRATE_PFN_WRITE)
@@ -952,8 +946,8 @@ static void nouveau_dmem_migrate_chunk(struct nouveau_drm *drm,
 	for (i = 0; addr < args->end; ) {
 		struct folio *folio;
 
-		args->dst[i] = nouveau_dmem_migrate_copy_one(drm, svmm,
-				args->src[i], dma_info + nr_dma, pfns + i);
+		args->dst[i] = nouveau_dmem_migrate_copy_one(drm, args->src[i],
+				dma_info + nr_dma, pfns + i);
 		if (!args->dst[i]) {
 			i++;
 			addr += PAGE_SIZE;
@@ -1030,15 +1024,20 @@ nouveau_dmem_migrate_vma(struct nouveau_drm *drm,
 		else
 			args.end = args.start + (max << PAGE_SHIFT);
 
+		/* Again per chunk: a concurrent bind may have cleared it */
+		WRITE_ONCE(svmm->migrating, current);
 		ret = migrate_vma_setup(&args);
-		if (ret)
+		if (ret) {
+			cmpxchg(&svmm->migrating, current, NULL);
 			goto out_free_pfns;
+		}
 
 		if (args.cpages)
 			nouveau_dmem_migrate_chunk(drm, svmm, &args, dma_info,
 						   pfns);
 		args.start = args.end;
 	}
+	cmpxchg(&svmm->migrating, current, NULL);
 
 	ret = 0;
 out_free_pfns:
