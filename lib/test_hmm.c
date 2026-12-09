@@ -1008,7 +1008,9 @@ static void dmirror_migrate_alloc_and_copy(struct migrate_vma *args,
 			}
 		}
 
-		if (spage)
+		if (dmirror->flags & HMM_DMIRROR_FLAG_BENCH_NOCOPY)
+			;	/* benchmark: time the walks, not the copy */
+		else if (spage)
 			copy_highpage(rpage, spage);
 		else
 			clear_highpage(rpage);
@@ -1503,9 +1505,79 @@ unlock:
 	return ret;
 }
 
+/*
+ * Benchmark only: the write migration of do_fault_and_migrate() done the way
+ * drivers do it without HMM_PFN_REQ_MIGRATE: a faulting hmm_range_fault()
+ * walk first (which breaks COW sharing), then migrate_vma_setup() walking
+ * the range again to collect, and a third hmm_range_fault() walk after the
+ * migration to look up what to map, as drivers do. Same copy as the one
+ * walk way, which maps from its migrating walk.
+ */
+static int do_fault_then_migrate(struct dmirror *dmirror,
+				 struct hmm_range *range)
+{
+	struct migrate_vma *migrate = range->migrate;
+	struct mm_struct *mm = dmirror->notifier.mm;
+	unsigned long timeout =
+		jiffies + msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
+	struct hmm_range fault = *range;
+	int ret;
+
+	fault.migrate = NULL;
+	fault.default_flags &= ~HMM_PFN_REQ_MIGRATE;
+
+	WRITE_ONCE(dmirror->migrating, current);
+	do {
+		fault.notifier_seq = mmu_interval_read_begin(fault.notifier);
+		mmap_read_lock(mm);
+
+		/* First walk: fault in for write */
+		ret = hmm_range_fault(&fault);
+		if (ret)
+			goto unlock;
+
+		/* Second walk: collect */
+		migrate->vma = vma_lookup(mm, range->start);
+		migrate->start = range->start;
+		migrate->end = range->end;
+		ret = migrate_vma_setup(migrate);
+		if (ret)
+			goto unlock;
+
+		mutex_lock(&dmirror->mutex);
+		dmirror_do_update(dmirror, range->start, range->end);
+		mutex_unlock(&dmirror->mutex);
+
+		dmirror_migrate_alloc_and_copy(migrate, dmirror);
+		migrate_vma_pages(migrate);
+		migrate_vma_finalize(migrate);
+
+		/*
+		 * Third walk, as drivers do after migrating: look up what to
+		 * map in the device page table (the device's own pages now).
+		 */
+		fault.notifier_seq = mmu_interval_read_begin(fault.notifier);
+		ret = hmm_range_fault(&fault);
+		if (ret)
+			goto unlock;
+		mutex_lock(&dmirror->mutex);
+		if (mmu_interval_read_retry(&dmirror->notifier,
+					    fault.notifier_seq))
+			ret = -EBUSY;
+		else
+			ret = dmirror_do_fault(dmirror, &fault);
+		mutex_unlock(&dmirror->mutex);
+unlock:
+		mmap_read_unlock(mm);
+	} while (ret == -EBUSY && !time_after(jiffies, timeout));
+	WRITE_ONCE(dmirror->migrating, NULL);
+
+	return ret;
+}
+
 static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 					       struct hmm_dmirror_cmd *cmd,
-					       bool write)
+					       bool write, bool legacy)
 {
 	unsigned long start, size, end, next;
 	unsigned long *src_pfns, *dst_pfns;
@@ -1560,9 +1632,18 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 		pr_debug("Fault and migrate range start:%#lx end:%#lx\n",
 			 range.start, range.end);
 
-		ret = do_fault_and_migrate(dmirror, &range);
+		if (legacy)
+			ret = do_fault_then_migrate(dmirror, &range);
+		else
+			ret = do_fault_and_migrate(dmirror, &range);
 		if (ret)
 			goto out_mmput;
+	}
+
+	/* Benchmark: no read-back; the caller checks with a snapshot */
+	if (dmirror->flags & HMM_DMIRROR_FLAG_BENCH_NOCOPY) {
+		cmd->cpages = cmd->npages;
+		goto out_mmput;
 	}
 
 	/*
@@ -1881,11 +1962,18 @@ static long dmirror_fops_unlocked_ioctl(struct file *filp,
 		break;
 
 	case HMM_DMIRROR_MIGRATE_ON_FAULT_TO_DEV:
-		ret = dmirror_fault_and_migrate_to_device(dmirror, &cmd, false);
+		ret = dmirror_fault_and_migrate_to_device(dmirror, &cmd, false,
+							  false);
 		break;
 
 	case HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV:
-		ret = dmirror_fault_and_migrate_to_device(dmirror, &cmd, true);
+		ret = dmirror_fault_and_migrate_to_device(dmirror, &cmd, true,
+							  false);
+		break;
+
+	case HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV:
+		ret = dmirror_fault_and_migrate_to_device(dmirror, &cmd, true,
+							  true);
 		break;
 
 	case HMM_DMIRROR_MIGRATE_TO_SYS:
