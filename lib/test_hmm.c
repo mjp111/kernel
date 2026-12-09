@@ -1418,11 +1418,98 @@ free_mem:
 	return ret;
 }
 
-static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range)
+/*
+ * Benchmark: an interval notifier over just the chunk being migrated, as
+ * drivers register per range (the dmirror's own covers the whole mm, so any
+ * zap anywhere would make every migrating walk stale). Own MIGRATE
+ * invalidations are skipped as in dmirror_interval_invalidate().
+ */
+static bool dmirror_bench_chunk_invalidate(struct mmu_interval_notifier *mni,
+					   const struct mmu_notifier_range *range,
+					   unsigned long cur_seq)
+{
+	struct dmirror *dmirror =
+		container_of(mni, struct dmirror_interval, notifier)->dmirror;
+
+	if (range->event == MMU_NOTIFY_MIGRATE &&
+	    range->owner == dmirror->mdevice &&
+	    READ_ONCE(dmirror->migrating) == current)
+		return true;
+
+	if (mmu_notifier_range_blockable(range))
+		mutex_lock(&dmirror->mutex);
+	else if (!mutex_trylock(&dmirror->mutex))
+		return false;
+	mmu_interval_set_seq(mni, cur_seq);
+	mutex_unlock(&dmirror->mutex);
+	return true;
+}
+
+static const struct mmu_interval_notifier_ops dmirror_bench_chunk_ops = {
+	.invalidate = dmirror_bench_chunk_invalidate,
+};
+
+/* Benchmark: a page is done if migrated now or already on this device */
+static bool dmirror_bench_page_done(struct dmirror *dmirror, struct page *page)
+{
+	return page && is_zone_device_page(page) &&
+	       page_pgmap(page)->owner == dmirror->mdevice;
+}
+
+/*
+ * Pages the walk found already on this device, from hmm_pfns[] before
+ * migrate_hmm_range_setup() turns them into src[] (zeroing what it doesn't
+ * collect). A chunk is at most PFNS_ARRAY_SIZE entries.
+ */
+static void dmirror_bench_ondev(struct dmirror *dmirror,
+				const unsigned long *hmm_pfns,
+				unsigned long npages, unsigned long *ondev)
+{
+	unsigned long i;
+
+	bitmap_zero(ondev, PFNS_ARRAY_SIZE);
+	for (i = 0; i < npages; i++)
+		if ((hmm_pfns[i] & HMM_PFN_VALID) &&
+		    !(hmm_pfns[i] & HMM_PFN_MIGRATE) &&
+		    dmirror_bench_page_done(dmirror, hmm_pfn_to_page(hmm_pfns[i])))
+			__set_bit(i, ondev);
+}
+
+/* From a migration's src[] after migrate_vma_pages(), and the bitmap above */
+static bool dmirror_bench_migrated_all(const unsigned long *src,
+				       unsigned long npages,
+				       const unsigned long *ondev)
+{
+	unsigned long i;
+
+	for (i = 0; i < npages; i++)
+		if (!(src[i] & MIGRATE_PFN_MIGRATE) && !test_bit(i, ondev))
+			return false;
+	return true;
+}
+
+/* From an hmm_range_fault() walk */
+static bool dmirror_bench_on_device(struct dmirror *dmirror,
+				    const unsigned long *hmm_pfns,
+				    unsigned long npages)
+{
+	unsigned long i;
+
+	for (i = 0; i < npages; i++)
+		if (!(hmm_pfns[i] & HMM_PFN_VALID) ||
+		    !dmirror_bench_page_done(dmirror,
+					     hmm_pfn_to_page(hmm_pfns[i])))
+			return false;
+	return true;
+}
+
+static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range,
+				bool *done)
 {
 	struct migrate_vma *migrate = range->migrate;
 	unsigned long timeout =
 		jiffies + msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
+	DECLARE_BITMAP(ondev, PFNS_ARRAY_SIZE);
 	int ret;
 
 	WRITE_ONCE(dmirror->migrating, current);
@@ -1435,6 +1522,8 @@ static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range
 		ret = hmm_range_fault(range);
 		if (ret)	/* nothing stays collected on error */
 			goto unlock;
+		dmirror_bench_ondev(dmirror, range->hmm_pfns,
+				(range->end - range->start) >> PAGE_SHIFT, ondev);
 		migrate_hmm_range_setup(range);
 
 		/*
@@ -1450,9 +1539,12 @@ static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range
 
 		dmirror_migrate_alloc_and_copy(migrate, dmirror);
 		migrate_vma_pages(migrate);
+		/* The driver check: from this same walk */
+		*done = dmirror_bench_migrated_all(migrate->src,
+				(range->end - range->start) >> PAGE_SHIFT, ondev);
 
 		mutex_lock(&dmirror->mutex);
-		if (mmu_interval_read_retry(&dmirror->notifier,
+		if (mmu_interval_read_retry(range->notifier,
 					    range->notifier_seq))
 			ret = -EBUSY;
 		else
@@ -1477,7 +1569,7 @@ unlock:
  * walk way, which maps from its migrating walk.
  */
 static int do_fault_then_migrate(struct dmirror *dmirror,
-				 struct hmm_range *range)
+				 struct hmm_range *range, bool *done)
 {
 	struct migrate_vma *migrate = range->migrate;
 	struct mm_struct *mm = dmirror->notifier.mm;
@@ -1524,12 +1616,15 @@ static int do_fault_then_migrate(struct dmirror *dmirror,
 		if (ret)
 			goto unlock;
 		mutex_lock(&dmirror->mutex);
-		if (mmu_interval_read_retry(&dmirror->notifier,
+		if (mmu_interval_read_retry(fault.notifier,
 					    fault.notifier_seq))
 			ret = -EBUSY;
 		else
 			ret = dmirror_do_fault(dmirror, &fault);
 		mutex_unlock(&dmirror->mutex);
+		/* The driver check: from the third walk */
+		*done = dmirror_bench_on_device(dmirror, fault.hmm_pfns,
+				(range->end - range->start) >> PAGE_SHIFT);
 unlock:
 		mmap_read_unlock(mm);
 	} while (ret == -EBUSY && !time_after(jiffies, timeout));
@@ -1542,7 +1637,9 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 					       struct hmm_dmirror_cmd *cmd,
 					       bool write, bool legacy)
 {
-	unsigned long start, size, end, next;
+	unsigned long start, size, end, next, tries, retries = 0;
+	bool bench_retry = dmirror->flags & HMM_DMIRROR_FLAG_BENCH_RETRY;
+	struct dmirror_interval chunk = { .dmirror = dmirror };
 	unsigned long *src_pfns, *dst_pfns;
 	struct migrate_vma migrate = { 0 };
 	struct hmm_range range = { 0 };
@@ -1594,13 +1691,36 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 		pr_debug("Fault and migrate range start:%#lx end:%#lx\n",
 			 range.start, range.end);
 
-		if (legacy)
-			ret = do_fault_then_migrate(dmirror, &range);
-		else
-			ret = do_fault_and_migrate(dmirror, &range);
+		if (bench_retry) {
+			ret = mmu_interval_notifier_insert(&chunk.notifier,
+					dmirror->notifier.mm, range.start,
+					range.end - range.start,
+					&dmirror_bench_chunk_ops);
+			if (ret)
+				goto out_mmput;
+			range.notifier = &chunk.notifier;
+		}
+		for (tries = 0; ; tries++) {
+			bool done = true;
+
+			if (legacy)
+				ret = do_fault_then_migrate(dmirror, &range, &done);
+			else
+				ret = do_fault_and_migrate(dmirror, &range, &done);
+			/* Benchmark: redo the chunk until all of it is there */
+			if (ret || done || tries >= 100 || !bench_retry)
+				break;
+			retries++;
+		}
+		if (bench_retry) {
+			mmu_interval_notifier_remove(&chunk.notifier);
+			range.notifier = &dmirror->notifier;
+		}
 		if (ret)
 			goto out_mmput;
 	}
+
+	cmd->faults = retries;	/* benchmark: chunks redone */
 
 	/* Benchmark: no read-back; the caller checks with a snapshot */
 	if (dmirror->flags & HMM_DMIRROR_FLAG_BENCH_NOCOPY) {

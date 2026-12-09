@@ -3085,12 +3085,11 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow, 1200)
 }
 
 /*
- * Interference: while the first round migrates, a CPU thread keeps zapping
- * random pages and writing them again (a fresh system page; one already on
- * the device is moved back by the write). The caller loops as a driver would
- * until everything is on the device.
+ * Interference: CPU threads keep zapping random pages and writing them again
+ * (the zap frees the page, also one already on the device, and the write
+ * faults in a fresh system page).
  */
-#define MOF_NOISE_THREADS 4
+#define MOF_NOISE_THREADS_MAX 4
 
 struct mof_noise {
 	char *ptr;
@@ -3130,36 +3129,22 @@ static void mof_noise_stop(struct mof_noise *n, struct mof_noise_thread *t,
 		pthread_join(t[k].thread, NULL);
 }
 
-/* Pages not yet on the device, from a snapshot */
-static long mof_not_on_device(int fd, struct hmm_buffer *buffer,
-			      unsigned long npages)
-{
-	unsigned char *m = buffer->mirror;
-	unsigned long i;
-	long left = 0;
-
-	if (hmm_dmirror_cmd(fd, HMM_DMIRROR_SNAPSHOT, buffer, npages))
-		return -1;
-	for (i = 0; i < npages; i++)
-		if ((m[i] & 0xF0) != HMM_DMIRROR_PROT_DEV_PRIVATE_LOCAL &&
-		    (m[i] & 0xF0) != HMM_DMIRROR_PROT_DEV_COHERENT_LOCAL)
-			left++;
-	return left;
-}
-
-static int mof_noisy_migrate_ms(int fd, unsigned long cmd, size_t size,
-				double *ms, unsigned int *rounds,
-				long *stranded)
+/*
+ * Migrate with the completeness retry done in the kernel per chunk, as a
+ * driver's fault handler does: one ioctl, with the interference running
+ * during all of it. A chunk zapped again after it was done is a later fault,
+ * not part of this one, so there is no final snapshot.
+ */
+static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
+			 double *ms, unsigned long *retries)
 {
 	unsigned long npages = size / sysconf(_SC_PAGESIZE);
-	struct mof_noise_thread threads[MOF_NOISE_THREADS];
+	struct mof_noise_thread threads[MOF_NOISE_THREADS_MAX];
 	struct mof_noise noise = { 0 };
 	struct hmm_buffer *buffer;
-	int started = 0, stopped = 0;
+	int started, ret = -1;
 	unsigned long i;
 	double t0, t1;
-	long left;
-	int ret = -1;
 	int *ptr;
 
 	buffer = hmm_buffer_alloc(size, size, PROT_READ | PROT_WRITE,
@@ -3174,7 +3159,7 @@ static int mof_noisy_migrate_ms(int fd, unsigned long cmd, size_t size,
 	noise.ptr = buffer->ptr;
 	noise.npages = npages;
 	noise.page_size = sysconf(_SC_PAGESIZE);
-	for (started = 0; started < MOF_NOISE_THREADS; started++) {
+	for (started = 0; started < nthreads; started++) {
 		threads[started].n = &noise;
 		threads[started].seed = started + 1;
 		if (pthread_create(&threads[started].thread, NULL,
@@ -3184,46 +3169,37 @@ static int mof_noisy_migrate_ms(int fd, unsigned long cmd, size_t size,
 		}
 	}
 
-	*rounds = 0;
-	*stranded = 0;
 	t0 = mof_now_ms();
 	do {
 		ret = hmm_dmirror_cmd(fd, cmd, buffer, npages);
-		if (ret == -EBUSY || ret == -EAGAIN)
-			ret = 0;	/* a driver retries */
-		(*rounds)++;
-		if (*rounds == 1) {
-			/* Interference only while the first round runs */
-			mof_noise_stop(&noise, threads, started);
-			stopped = 1;
-		}
-		left = ret ? -1 : mof_not_on_device(fd, buffer, npages);
-		if (*rounds == 1)
-			*stranded = left;
-	} while (left > 0 && *rounds < 100);
+	} while (ret == -EBUSY || ret == -EAGAIN);
 	t1 = mof_now_ms();
-	if (!stopped)
-		mof_noise_stop(&noise, threads, started);
+	mof_noise_stop(&noise, threads, started);
 	*ms = t1 - t0;
-	ret = left == 0 ? 0 : -1;
+	*retries = buffer->faults;
 out:
 	hmm_buffer_free(buffer);
 	return ret;
 }
 
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise, 1200)
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
 {
 	static const size_t sizes_mb[] = { 16, 64, 256 };
-	enum { ITERATIONS = 7 };
+	enum { ITERATIONS = 15 };
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	/* Don't oversubscribe: the migrating thread needs a CPU too */
+	int many = ncpu - 1 < MOF_NOISE_THREADS_MAX ? ncpu - 1 :
+		   MOF_NOISE_THREADS_MAX;
+	int threads[2] = { 1, many };
+	unsigned int ntables = many > 1 ? 2 : 1;
 	double legacy[ITERATIONS], mof[ITERATIONS];
-	unsigned int rl[ITERATIONS], rm[ITERATIONS];
-	double sl[ITERATIONS], sm[ITERATIONS];
-	long st;
+	double rl[ITERATIONS], rm[ITERATIONS];
 	struct hmm_buffer *flags_buf;
-	unsigned int s, i;
+	unsigned int s, i, t;
+	unsigned long r;
 	int fd;
 
-	/* Time the walks and rounds, not the data copy */
+	/* No data copy, chunks redone in the kernel until complete */
 	fd = hmm_open(variant->device_number);
 	ASSERT_GE(fd, 0);
 	flags_buf = hmm_buffer_alloc(self->page_size, self->page_size,
@@ -3231,55 +3207,52 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise, 1200)
 				     MAP_PRIVATE | MAP_ANONYMOUS, -1);
 	ASSERT_NE(flags_buf, NULL);
 	ASSERT_EQ(hmm_dmirror_cmd(fd, HMM_DMIRROR_FLAGS, flags_buf,
-				  HMM_DMIRROR_FLAG_BENCH_NOCOPY), 0);
+				  HMM_DMIRROR_FLAG_BENCH_NOCOPY |
+				  HMM_DMIRROR_FLAG_BENCH_RETRY), 0);
 	hmm_buffer_free(flags_buf);
 
-	printf("\nWrite migration with %d CPU threads zapping and rewriting pages\n",
-	       MOF_NOISE_THREADS);
-	printf("during the first round; looped until all is on the device\n");
-	printf("(private pages, no data copy, median of %d; left = pages still to\n",
-	       ITERATIONS);
-	printf("migrate after round 1, median)\n");
-	printf("  size   | old way: ms  rounds  left | one walk: ms  rounds  left | improvement\n");
-	printf("---------------------------------------------------------------------------------\n");
+	printf("\nWrite migration while CPU threads zap and rewrite random pages\n");
+	printf("throughout; each chunk redone in the kernel until it is all on\n");
+	printf("the device, as a driver does (private pages, no data copy,\n");
+	printf("median (min) of %d; redone = chunks redone, median; %ld CPUs)\n",
+	       ITERATIONS, ncpu);
 
-	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
-		size_t size = sizes_mb[s] << 20;
-		unsigned int rlm, rmm, j;
-		double l, m;
+	for (t = 0; t < ntables; t++) {
+		printf("\n%d CPU thread%s\n", threads[t], threads[t] > 1 ? "s" : "");
+		printf("  size   | old way: ms (min)    redone | one walk: ms (min)   redone | improvement\n");
+		printf("------------------------------------------------------------------------------------\n");
+		for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
+			size_t size = sizes_mb[s] << 20;
+			double l, m;
 
-		for (i = 0; i < ITERATIONS; i++) {
-			/* Alternate the order so neither always runs first */
-			if (i & 1) {
-				ASSERT_EQ(mof_noisy_migrate_ms(fd,
-					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
-					size, &mof[i], &rm[i], &st), 0);
-				sm[i] = st;
-				ASSERT_EQ(mof_noisy_migrate_ms(fd,
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
-					size, &legacy[i], &rl[i], &st), 0);
-				sl[i] = st;
-			} else {
-				ASSERT_EQ(mof_noisy_migrate_ms(fd,
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
-					size, &legacy[i], &rl[i], &st), 0);
-				sl[i] = st;
-				ASSERT_EQ(mof_noisy_migrate_ms(fd,
-					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
-					size, &mof[i], &rm[i], &st), 0);
-				sm[i] = st;
+			for (i = 0; i < ITERATIONS; i++) {
+				unsigned long first = (i & 1) ?
+					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV :
+					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV;
+				unsigned long second = (i & 1) ?
+					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV :
+					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV;
+				double *t1 = (i & 1) ? &mof[i] : &legacy[i];
+				double *t2 = (i & 1) ? &legacy[i] : &mof[i];
+				double *r1 = (i & 1) ? &rm[i] : &rl[i];
+				double *r2 = (i & 1) ? &rl[i] : &rm[i];
+
+				/* Alternate the order so neither always runs first */
+				ASSERT_EQ(mof_kretry_ms(fd, first, size,
+							threads[t], t1, &r), 0);
+				*r1 = r;
+				ASSERT_EQ(mof_kretry_ms(fd, second, size,
+							threads[t], t2, &r), 0);
+				*r2 = r;
 			}
+			l = mof_median(legacy, ITERATIONS);
+			m = mof_median(mof, ITERATIONS);
+			/* mof_median() sorted them: [0] is the minimum */
+			printf(" %4zu MB | %8.2f (%8.2f) %6.0f | %8.2f (%8.2f) %6.0f | %+.1f%%\n",
+			       sizes_mb[s], l, legacy[0], mof_median(rl, ITERATIONS),
+			       m, mof[0], mof_median(rm, ITERATIONS),
+			       (l - m) / l * 100.0);
 		}
-		/* Rounds: the largest seen, times: the median */
-		for (rlm = rmm = 0, j = 0; j < ITERATIONS; j++) {
-			rlm = rl[j] > rlm ? rl[j] : rlm;
-			rmm = rm[j] > rmm ? rm[j] : rmm;
-		}
-		l = mof_median(legacy, ITERATIONS);
-		m = mof_median(mof, ITERATIONS);
-		printf(" %4zu MB | %8.2f  max %3u %5.0f | %8.2f  max %3u %5.0f | %+.1f%%\n",
-		       sizes_mb[s], l, rlm, mof_median(sl, ITERATIONS),
-		       m, rmm, mof_median(sm, ITERATIONS), (l - m) / l * 100.0);
 	}
 	close(fd);
 }
