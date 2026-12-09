@@ -1505,8 +1505,13 @@ static void dmirror_bench_ondev(struct dmirror *dmirror,
 	unsigned long i;
 
 	bitmap_zero(ondev, PFNS_ARRAY_SIZE);
+	/*
+	 * For a write migration, a page already on the device counts only if
+	 * writable: after a fork it is read-only (COW shared) and not done.
+	 */
 	for (i = 0; i < npages; i++)
 		if ((hmm_pfns[i] & HMM_PFN_VALID) &&
+		    (hmm_pfns[i] & HMM_PFN_WRITE) &&
 		    !(hmm_pfns[i] & HMM_PFN_MIGRATE) &&
 		    dmirror_bench_page_done(dmirror, hmm_pfn_to_page(hmm_pfns[i])))
 			__set_bit(i, ondev);
@@ -1532,8 +1537,10 @@ static bool dmirror_bench_on_device(struct dmirror *dmirror,
 {
 	unsigned long i;
 
+	/* As above: for a write migration, on the device and writable */
 	for (i = 0; i < npages; i++)
 		if (!(hmm_pfns[i] & HMM_PFN_VALID) ||
+		    !(hmm_pfns[i] & HMM_PFN_WRITE) ||
 		    !dmirror_bench_page_done(dmirror,
 					     hmm_pfn_to_page(hmm_pfns[i])))
 			return false;

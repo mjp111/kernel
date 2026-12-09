@@ -3131,19 +3131,40 @@ static void mof_noise_stop(struct mof_noise *n, struct mof_noise_thread *t,
 }
 
 /*
+ * Fork storm: keep forking short lived children. Each fork write protects
+ * the whole range (COW sharing until the child exits), so a write migration
+ * has to fault the pages for write again.
+ */
+static void *mof_fork_fn(void *arg)
+{
+	struct mof_noise_thread *t = arg;
+
+	while (!t->n->stop) {
+		pid_t pid = fork();
+
+		if (pid == 0)
+			_exit(0);
+		if (pid > 0)
+			waitpid(pid, NULL, 0);
+	}
+	return NULL;
+}
+
+/*
  * Migrate with the completeness retry done in the kernel per chunk, as a
  * driver's fault handler does: one ioctl, with the interference running
  * during all of it. A chunk zapped again after it was done is a later fault,
  * not part of this one, so there is no final snapshot.
  */
 static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
-			 double *ms, unsigned long *retries)
+			 void *(*noise_fn)(void *), double *ms,
+			 unsigned long *retries)
 {
 	unsigned long npages = size / sysconf(_SC_PAGESIZE);
 	struct mof_noise_thread threads[MOF_NOISE_THREADS_MAX];
 	struct mof_noise noise = { 0 };
 	struct hmm_buffer *buffer;
-	int started, ret = -1;
+	int started = 0, ret = -1;
 	unsigned long i;
 	double t0, t1;
 	int *ptr;
@@ -3164,7 +3185,7 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 		threads[started].n = &noise;
 		threads[started].seed = started + 1;
 		if (pthread_create(&threads[started].thread, NULL,
-				   mof_noise_fn, &threads[started])) {
+				   noise_fn, &threads[started])) {
 			mof_noise_stop(&noise, threads, started);
 			goto out;
 		}
@@ -3183,78 +3204,124 @@ out:
 	return ret;
 }
 
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
+/* One table: both ways at each size, median (min) of iterations */
+static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
+			    const char *title)
 {
 	static const size_t sizes_mb[] = { 16, 64, 256 };
 	enum { ITERATIONS = 15 };
+	double legacy[ITERATIONS], mof[ITERATIONS];
+	double rl[ITERATIONS], rm[ITERATIONS];
+	unsigned long r;
+	unsigned int s, i;
+
+	printf("\n%s\n", title);
+	printf("  size   | old way: ms (min)    redone | one walk: ms (min)   redone | improvement\n");
+	printf("------------------------------------------------------------------------------------\n");
+	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
+		size_t size = sizes_mb[s] << 20;
+		double l, m;
+
+		for (i = 0; i < ITERATIONS; i++) {
+			unsigned long first = (i & 1) ?
+				HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV :
+				HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV;
+			unsigned long second = (i & 1) ?
+				HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV :
+				HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV;
+			double *t1 = (i & 1) ? &mof[i] : &legacy[i];
+			double *t2 = (i & 1) ? &legacy[i] : &mof[i];
+			double *r1 = (i & 1) ? &rm[i] : &rl[i];
+			double *r2 = (i & 1) ? &rl[i] : &rm[i];
+
+			/* Alternate the order so neither always runs first */
+			if (mof_kretry_ms(fd, first, size, nthreads, noise_fn,
+					  t1, &r))
+				return -1;
+			*r1 = r;
+			if (mof_kretry_ms(fd, second, size, nthreads, noise_fn,
+					  t2, &r))
+				return -1;
+			*r2 = r;
+		}
+		l = mof_median(legacy, ITERATIONS);
+		m = mof_median(mof, ITERATIONS);
+		/* mof_median() sorted them: [0] is the minimum */
+		printf(" %4zu MB | %8.2f (%8.2f) %6.0f | %8.2f (%8.2f) %6.0f | %+.1f%%\n",
+		       sizes_mb[s], l, legacy[0], mof_median(rl, ITERATIONS),
+		       m, mof[0], mof_median(rm, ITERATIONS),
+		       (l - m) / l * 100.0);
+	}
+	return 0;
+}
+
+/* A device file migrating without data copy, chunks redone until complete */
+static int mof_bench_fd(int device_number, size_t page_size)
+{
+	struct hmm_buffer *flags_buf;
+	int fd, ret;
+
+	fd = hmm_open(device_number);
+	if (fd < 0)
+		return fd;
+	flags_buf = hmm_buffer_alloc(page_size, page_size,
+				     PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	if (!flags_buf) {
+		close(fd);
+		return -1;
+	}
+	ret = hmm_dmirror_cmd(fd, HMM_DMIRROR_FLAGS, flags_buf,
+			      HMM_DMIRROR_FLAG_BENCH_NOCOPY |
+			      HMM_DMIRROR_FLAG_BENCH_RETRY);
+	hmm_buffer_free(flags_buf);
+	if (ret) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
+{
 	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 	/* Don't oversubscribe: the migrating thread needs a CPU too */
 	int many = ncpu - 1 < MOF_NOISE_THREADS_MAX ? ncpu - 1 :
 		   MOF_NOISE_THREADS_MAX;
-	int threads[2] = { 1, many };
-	unsigned int ntables = many > 1 ? 2 : 1;
-	double legacy[ITERATIONS], mof[ITERATIONS];
-	double rl[ITERATIONS], rm[ITERATIONS];
-	struct hmm_buffer *flags_buf;
-	unsigned int s, i, t;
-	unsigned long r;
-	int fd;
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
 
-	/* No data copy, chunks redone in the kernel until complete */
-	fd = hmm_open(variant->device_number);
 	ASSERT_GE(fd, 0);
-	flags_buf = hmm_buffer_alloc(self->page_size, self->page_size,
-				     PROT_READ | PROT_WRITE,
-				     MAP_PRIVATE | MAP_ANONYMOUS, -1);
-	ASSERT_NE(flags_buf, NULL);
-	ASSERT_EQ(hmm_dmirror_cmd(fd, HMM_DMIRROR_FLAGS, flags_buf,
-				  HMM_DMIRROR_FLAG_BENCH_NOCOPY |
-				  HMM_DMIRROR_FLAG_BENCH_RETRY), 0);
-	hmm_buffer_free(flags_buf);
-
 	printf("\nWrite migration while CPU threads zap and rewrite random pages\n");
 	printf("throughout; each chunk redone in the kernel until it is all on\n");
 	printf("the device, as a driver does (private pages, no data copy,\n");
-	printf("median (min) of %d; redone = chunks redone, median; %ld CPUs)\n",
-	       ITERATIONS, ncpu);
+	printf("median (min) of 15; redone = chunks redone, median; %ld CPUs)\n",
+	       ncpu);
+	ASSERT_EQ(mof_kretry_table(fd, 1, mof_noise_fn,
+				   "1 CPU thread"), 0);
+	if (many > 1) {
+		char title[32];
 
-	for (t = 0; t < ntables; t++) {
-		printf("\n%d CPU thread%s\n", threads[t], threads[t] > 1 ? "s" : "");
-		printf("  size   | old way: ms (min)    redone | one walk: ms (min)   redone | improvement\n");
-		printf("------------------------------------------------------------------------------------\n");
-		for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
-			size_t size = sizes_mb[s] << 20;
-			double l, m;
-
-			for (i = 0; i < ITERATIONS; i++) {
-				unsigned long first = (i & 1) ?
-					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV :
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV;
-				unsigned long second = (i & 1) ?
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV :
-					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV;
-				double *t1 = (i & 1) ? &mof[i] : &legacy[i];
-				double *t2 = (i & 1) ? &legacy[i] : &mof[i];
-				double *r1 = (i & 1) ? &rm[i] : &rl[i];
-				double *r2 = (i & 1) ? &rl[i] : &rm[i];
-
-				/* Alternate the order so neither always runs first */
-				ASSERT_EQ(mof_kretry_ms(fd, first, size,
-							threads[t], t1, &r), 0);
-				*r1 = r;
-				ASSERT_EQ(mof_kretry_ms(fd, second, size,
-							threads[t], t2, &r), 0);
-				*r2 = r;
-			}
-			l = mof_median(legacy, ITERATIONS);
-			m = mof_median(mof, ITERATIONS);
-			/* mof_median() sorted them: [0] is the minimum */
-			printf(" %4zu MB | %8.2f (%8.2f) %6.0f | %8.2f (%8.2f) %6.0f | %+.1f%%\n",
-			       sizes_mb[s], l, legacy[0], mof_median(rl, ITERATIONS),
-			       m, mof[0], mof_median(rm, ITERATIONS),
-			       (l - m) / l * 100.0);
-		}
+		snprintf(title, sizeof(title), "%d CPU threads", many);
+		ASSERT_EQ(mof_kretry_table(fd, many, mof_noise_fn,
+					   title), 0);
 	}
+	close(fd);
+}
+
+/*
+ * Real world churn: a thread keeps forking short lived children while the
+ * buffer is migrated for write. Each fork write protects the whole range.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_forkstorm, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration while a thread keeps forking short lived\n");
+	printf("children (private pages, no data copy, chunks redone until\n");
+	printf("complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, 1, mof_fork_fn,
+				   "1 forking thread"), 0);
 	close(fd);
 }
 
