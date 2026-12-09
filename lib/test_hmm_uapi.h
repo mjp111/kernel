@@ -47,6 +47,8 @@ struct hmm_dmirror_cmd {
 #define HMM_DMIRROR_FLAG_FAIL_ALLOC	(1ULL << 0)
 /* Benchmark only: migrate without copying data or reading it back */
 #define HMM_DMIRROR_FLAG_BENCH_NOCOPY	(1ULL << 1)
+/* Benchmark only: redo a chunk until all of it is on the device, as a driver */
+#define HMM_DMIRROR_FLAG_BENCH_RETRY	(1ULL << 2)
 
 /*
  * Values returned in hmm_dmirror_cmd.ptr for HMM_DMIRROR_SNAPSHOT.
