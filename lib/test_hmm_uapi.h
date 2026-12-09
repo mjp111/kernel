@@ -41,8 +41,12 @@ struct hmm_dmirror_cmd {
 #define HMM_DMIRROR_READ_UNLOCKED		_IOWR('H', 0x09, struct hmm_dmirror_cmd)
 #define HMM_DMIRROR_MIGRATE_ON_FAULT_TO_DEV	_IOWR('H', 0x0a, struct hmm_dmirror_cmd)
 #define HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV _IOWR('H', 0x0b, struct hmm_dmirror_cmd)
+/* Benchmark only: the same write migration done the old way, in two walks */
+#define HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV	_IOWR('H', 0x0c, struct hmm_dmirror_cmd)
 
 #define HMM_DMIRROR_FLAG_FAIL_ALLOC	(1ULL << 0)
+/* Benchmark only: migrate without copying data or reading it back */
+#define HMM_DMIRROR_FLAG_BENCH_NOCOPY	(1ULL << 1)
 
 /*
  * Values returned in hmm_dmirror_cmd.ptr for HMM_DMIRROR_SNAPSHOT.
