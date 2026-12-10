@@ -1796,7 +1796,13 @@ static int do_seq2(struct dmirror *dmirror, struct hmm_range *range,
 		}
 		migrate_vma_finalize(migrate);
 
-		/* Something is left: fault in, and migrate again */
+		/*
+		 * Something is left: fault in, and migrate again. Step 1 may
+		 * have invalidated the range itself (try_to_migrate() of a page
+		 * mapped elsewhere too), so a new notifier sequence starts here;
+		 * what step 1 migrated is mapped from this walk.
+		 */
+		fault.notifier_seq = mmu_interval_read_begin(fault.notifier);
 		ret = hmm_range_fault(&fault);
 		if (ret)
 			goto unlock;
