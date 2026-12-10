@@ -3105,7 +3105,8 @@ struct mof_noise_thread {
 	unsigned int seed;
 };
 
-static void *mof_noise_fn(void *arg)
+/* Concurrent unmap and write: MADV_DONTNEED a random page, then write it */
+static void *mof_unmap_fn(void *arg)
 {
 	struct mof_noise_thread *t = arg;
 	struct mof_noise *n = t->n;
@@ -3131,7 +3132,7 @@ static void mof_noise_stop(struct mof_noise *n, struct mof_noise_thread *t,
 }
 
 /*
- * Fork storm: keep forking short lived children. Each fork write protects
+ * Concurrent fork(): keep forking short lived children. Each fork write protects
  * the whole range (COW sharing until the child exits), so a write migration
  * has to fault the pages for write again.
  */
@@ -3157,11 +3158,11 @@ static void *mof_fork_fn(void *arg)
  * not part of this one, so there is no final snapshot.
  */
 /*
- * How the buffer looks before a write migration: written by the CPU, never
- * touched (first touch by the device), or written and then COW shared with
- * a child that lives through the migration.
+ * How the buffer looks before a write migration: present and writable
+ * (written by the CPU), unpopulated (never written by the CPU), or COW
+ * shared after fork() with a child that runs through the migration.
  */
-enum mof_init { MOF_FILLED, MOF_UNTOUCHED, MOF_COW_CHILD };
+enum mof_init { MOF_PRESENT, MOF_UNPOPULATED, MOF_COW_SHARED };
 
 static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
 			 enum mof_init init, int nthreads,
@@ -3186,10 +3187,10 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
 		return -1;
 	if (madvise(buffer->ptr, size, MADV_NOHUGEPAGE))
 		goto out;
-	if (init != MOF_UNTOUCHED)
+	if (init != MOF_UNPOPULATED)
 		for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
 			ptr[i] = i;
-	if (init == MOF_COW_CHILD) {
+	if (init == MOF_COW_SHARED) {
 		/* The child keeps every page COW shared until told to exit */
 		if (pipe(pipefd))
 			goto out;
@@ -3344,7 +3345,86 @@ static int mof_bench_fd(int device_number, size_t page_size)
 	return fd;
 }
 
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
+/*
+ * Present, writable pages: written by the CPU, nothing else running, so only
+ * the walks differ. Sequence 1 must be slower here; if not, the benchmark
+ * itself is off.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_present, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of present, writable pages (written by the\n");
+	printf("CPU, nothing else running; no data copy, chunks redone until\n");
+	printf("complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 0, NULL,
+				   "present, writable pages"), 0);
+	close(fd);
+}
+
+/*
+ * Unpopulated memory: never written by the CPU, written first by the device
+ * (an output buffer). The one walk way and sequence 2 collect the empty
+ * entries as holes; sequence 1 (fault first) allocates and zeroes a page for
+ * each, then migrates it away.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_unpopulated, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of unpopulated memory (never written by the\n");
+	printf("CPU; no data copy, chunks redone until complete, median (min)\n");
+	printf("of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_UNPOPULATED, 0, NULL,
+				   "unpopulated memory"), 0);
+	close(fd);
+}
+
+/*
+ * COW shared after fork(): the buffer is written, then a child forks and runs
+ * through the migration, keeping every page COW shared. A write migration has
+ * to break the sharing: the one walk way faults and collects in one walk,
+ * sequence 1 faults first; sequence 2 collects the read-only pages, has to
+ * leave them, and faults and migrates again.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_shared, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of pages COW shared after fork() (the child\n");
+	printf("still running; no data copy, chunks redone until complete,\n");
+	printf("median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_COW_SHARED, 0, NULL,
+				   "COW shared after fork()"), 0);
+	close(fd);
+}
+
+/*
+ * Concurrent fork(): another thread keeps forking short lived children while
+ * the buffer is migrated for write. Each fork write protects the whole range,
+ * and the pages stay read-only after the child exits until written.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_concurrent_fork, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of present pages with concurrent fork() (another\n");
+	printf("thread keeps forking short lived children; no data copy, chunks\n");
+	printf("redone until complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 1, mof_fork_fn,
+				   "concurrent fork(), 1 thread"), 0);
+	close(fd);
+}
+
+/*
+ * Concurrent unmap and write: other threads keep doing MADV_DONTNEED on a
+ * random page of the buffer and writing it again while it is migrated.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_concurrent_unmap, 1200)
 {
 	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 	/* Don't oversubscribe: the migrating thread needs a CPU too */
@@ -3353,91 +3433,20 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
 	int fd = mof_bench_fd(variant->device_number, self->page_size);
 
 	ASSERT_GE(fd, 0);
-	printf("\nWrite migration while CPU threads zap and rewrite random pages\n");
-	printf("throughout; each chunk redone in the kernel until it is all on\n");
-	printf("the device, as a driver does (private pages, no data copy,\n");
-	printf("median (min) of 15; redone = chunks redone, median; %ld CPUs)\n",
+	printf("\nWrite migration of present pages with concurrent unmap and write\n");
+	printf("(threads MADV_DONTNEED a random page and write it; no data copy,\n");
+	printf("chunks redone until complete, median (min) of 15; %ld CPUs)\n",
 	       ncpu);
-	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 1, mof_noise_fn,
-				   "1 CPU thread"), 0);
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 1, mof_unmap_fn,
+				   "concurrent unmap and write, 1 thread"), 0);
 	if (many > 1) {
-		char title[32];
+		char title[48];
 
-		snprintf(title, sizeof(title), "%d CPU threads", many);
-		ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, many, mof_noise_fn,
+		snprintf(title, sizeof(title),
+			 "concurrent unmap and write, %d threads", many);
+		ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, many, mof_unmap_fn,
 					   title), 0);
 	}
-	close(fd);
-}
-
-/*
- * Real world churn: a thread keeps forking short lived children while the
- * buffer is migrated for write. Each fork write protects the whole range.
- */
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_forkstorm, 1200)
-{
-	int fd = mof_bench_fd(variant->device_number, self->page_size);
-
-	ASSERT_GE(fd, 0);
-	printf("\nWrite migration while a thread keeps forking short lived\n");
-	printf("children (private pages, no data copy, chunks redone until\n");
-	printf("complete, median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 1, mof_fork_fn,
-				   "1 forking thread"), 0);
-	close(fd);
-}
-
-/*
- * Baseline: the four ways with nothing else touching the buffer, so only
- * the walks differ. Both sequences must be slower here; if not, the
- * benchmark itself is off.
- */
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_quiet, 1200)
-{
-	int fd = mof_bench_fd(variant->device_number, self->page_size);
-
-	ASSERT_GE(fd, 0);
-	printf("\nWrite migration with nothing else running (private pages,\n");
-	printf("no data copy, chunks redone until complete, median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 0, NULL, "quiet"), 0);
-	close(fd);
-}
-
-/*
- * First touch: a buffer the CPU never wrote, written first by the device
- * (an output buffer). The one walk way and sequence 2 collect the empty
- * entries as holes; sequence 1 (fault first) allocates and zeroes a page for
- * each, then migrate it away.
- */
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_first_touch, 1200)
-{
-	int fd = mof_bench_fd(variant->device_number, self->page_size);
-
-	ASSERT_GE(fd, 0);
-	printf("\nWrite migration of a buffer never touched by the CPU (no data\n");
-	printf("copy, chunks redone until complete, median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, MOF_UNTOUCHED, 0, NULL, "first touch"),
-		  0);
-	close(fd);
-}
-
-/*
- * COW shared: the buffer is written, then a child forks and lives through
- * the migration, keeping every page COW shared. A write migration has to
- * break the sharing: the one walk way faults and collects in one walk,
- * sequence 1 faults first; sequence 2 collects the read-only pages, has to
- * leave them, and faults and migrates again.
- */
-TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_child, 1200)
-{
-	int fd = mof_bench_fd(variant->device_number, self->page_size);
-
-	ASSERT_GE(fd, 0);
-	printf("\nWrite migration of a buffer COW shared with a living child\n");
-	printf("(private pages, no data copy, chunks redone until complete,\n");
-	printf("median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, MOF_COW_CHILD, 0, NULL, "COW child"),
-		  0);
 	close(fd);
 }
 
