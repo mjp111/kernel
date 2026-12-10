@@ -3157,7 +3157,8 @@ static void *mof_fork_fn(void *arg)
  */
 static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 			 void *(*noise_fn)(void *), double *ms,
-			 unsigned long *retries, unsigned long *gave_up)
+			 unsigned long *retries, unsigned long *busy,
+			 unsigned long *gave_up)
 {
 	unsigned long npages = size / sysconf(_SC_PAGESIZE);
 	struct mof_noise_thread threads[MOF_NOISE_THREADS_MAX];
@@ -3199,7 +3200,9 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 	t1 = mof_now_ms();
 	mof_noise_stop(&noise, threads, started);
 	*ms = t1 - t0;
-	*retries = buffer->faults;
+	/* Chunks redone; -EBUSY retries inside the kernel in the upper half */
+	*retries = buffer->faults & 0xffffffffUL;
+	*busy = buffer->faults >> 32;
 	*gave_up = buffer->cpages;
 out:
 	hmm_buffer_free(buffer);
@@ -3211,8 +3214,10 @@ out:
  * hold (fault, migrate, look up), the old way in two walks (fault, migrate,
  * map from the migration), the old way as drm_pagemap/drm_gpusvm users (Xe)
  * do it (migrate, then fault and look up, separate lock holds) and the one
- * walk way. Median (min) of iterations, chunks redone (median), chunks given
- * up (all iterations), and how much less time the one walk way took.
+ * walk way. Median (min) of iterations, chunks redone (median), -EBUSY
+ * retries inside a way (median; each redoes the chunk, unseen by the done
+ * check), chunks given up (all iterations), and how much less time the one
+ * walk way took.
  */
 static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 			    const char *title)
@@ -3231,13 +3236,14 @@ static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 		"old, Xe style (3 tries)",
 		"one walk",
 	};
-	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], med[WAYS];
-	unsigned long r, g, gave_up[WAYS];
+	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], eb[WAYS][ITERATIONS];
+	double med[WAYS];
+	unsigned long r, b, g, gave_up[WAYS];
 	unsigned int s, i, k;
 
 	printf("\n%s\n", title);
-	printf("  size   | way                     |   ms   (min)    | redone | given up | one walk\n");
-	printf("------------------------------------------------------------------------------------\n");
+	printf("  size   | way                     |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
+	printf("---------------------------------------------------------------------------------------------\n");
 	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
 		size_t size = sizes_mb[s] << 20;
 
@@ -3248,9 +3254,10 @@ static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 				unsigned int w = (i + k) % WAYS;
 
 				if (mof_kretry_ms(fd, cmds[w], size, nthreads,
-						  noise_fn, &t[w][i], &r, &g))
+						  noise_fn, &t[w][i], &r, &b, &g))
 					return -1;
 				rd[w][i] = r;
+				eb[w][i] = b;
 				gave_up[w] += g;
 			}
 		}
@@ -3261,9 +3268,10 @@ static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 				printf(" %4zu MB ", sizes_mb[s]);
 			else
 				printf("         ");
-			printf("| %-23s | %7.2f (%7.2f) | %6.0f | %8lu |",
+			printf("| %-23s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
 			       names[k], med[k], t[k][0],
-			       mof_median(rd[k], ITERATIONS), gave_up[k]);
+			       mof_median(rd[k], ITERATIONS),
+			       mof_median(eb[k], ITERATIONS), gave_up[k]);
 			if (k < WAYS - 1)
 				printf(" %+5.1f%%\n",
 				       (med[k] - med[WAYS - 1]) / med[k] * 100.0);
