@@ -60,6 +60,7 @@ struct hmm_vma_walk {
 	spinlock_t			*ptl;
 	/* fault and lock drop related fields */
 	bool				*mmlocked;
+	unsigned long			fault_start;
 	unsigned long			fault_end;
 	unsigned int			required_fault;
 	/*
@@ -346,6 +347,7 @@ static int hmm_record_fault(unsigned long addr, unsigned long end,
 	WARN_ON_ONCE(!required_fault);
 	HMM_ASSERT_UNLOCKED(hmm_vma_walk);
 	hmm_vma_walk->last = addr;
+	hmm_vma_walk->fault_start = addr;
 	hmm_vma_walk->fault_end = end;
 	hmm_vma_walk->required_fault = required_fault;
 	return HMM_FAULT_PENDING;
@@ -577,50 +579,92 @@ static bool hmm_migrate_zero_hole(const struct mm_walk *walk, pte_t pte)
 }
 
 /*
+ * When migrating, what a pte needs faulted, 0 if it isn't faulted: the
+ * caller's own device private pages are reported or collected, holes are
+ * collected without faulting, and anything else not faulted by
+ * hmm_vma_handle_pte() (another migration, an entry that is an error).
+ */
+static unsigned int hmm_migrate_pte_need_fault(struct mm_walk *walk, pte_t pte,
+					       unsigned long hmm_pfn)
+{
+	struct hmm_vma_walk *hmm_vma_walk = walk->private;
+	struct hmm_range *range = hmm_vma_walk->range;
+	unsigned long cpu_flags = 0;
+
+	if (pte_none(pte) || pte_is_uffd_wp_marker(pte)) {
+		if (pte_none(pte) && hmm_migrate_hole(hmm_vma_walk))
+			return 0;
+	} else if (!pte_present(pte)) {
+		const softleaf_t entry = softleaf_from_pte(pte);
+
+		if (softleaf_is_device_private(entry)) {
+			if (page_pgmap(softleaf_to_page(entry))->owner ==
+			    range->dev_private_owner)
+				return 0;
+		} else if (!softleaf_is_swap(entry) &&
+			   !softleaf_is_device_exclusive(entry)) {
+			return 0;
+		}
+	} else {
+		if (hmm_migrate_zero_hole(walk, pte))
+			return 0;
+		cpu_flags = pte_to_hmm_pfn_flags(range, pte);
+	}
+	return hmm_pte_need_fault(hmm_vma_walk, hmm_pfn, cpu_flags);
+}
+
+/*
  * When migrating, fault the run of ptes from @addr on that all need a fault
  * in one pass, instead of one page per walk. Nothing is collected while the
  * walk faults (see hmm_pte_need_fault()), so the run can't contain our own
- * migration entries. It stops at the caller's own device private pages,
- * which are reported or collected rather than faulted, at holes collected
- * without faulting, and at anything else not faulted here (another
- * migration, an entry that is an error). Called with the pte mapped.
+ * migration entries. Called with the pte mapped.
  */
 static unsigned long hmm_migrate_fault_end(struct mm_walk *walk,
 					   unsigned long addr,
 					   unsigned long end, pte_t *ptep,
 					   const unsigned long *hmm_pfn)
 {
-	struct hmm_vma_walk *hmm_vma_walk = walk->private;
-	struct hmm_range *range = hmm_vma_walk->range;
-
 	for (addr += PAGE_SIZE, ptep++, hmm_pfn++; addr < end;
-	     addr += PAGE_SIZE, ptep++, hmm_pfn++) {
-		pte_t pte = ptep_get(ptep);
-		unsigned long cpu_flags = 0;
+	     addr += PAGE_SIZE, ptep++, hmm_pfn++)
+		if (!hmm_migrate_pte_need_fault(walk, ptep_get(ptep), *hmm_pfn))
+			break;
+	return addr;
+}
 
-		if (pte_none(pte) || pte_is_uffd_wp_marker(pte)) {
-			if (pte_none(pte) && hmm_migrate_hole(hmm_vma_walk))
-				break;
-		} else if (!pte_present(pte)) {
-			const softleaf_t entry = softleaf_from_pte(pte);
+/*
+ * When migrating, before anything is collected in a pte table: fault first
+ * the next run further on that needs a fault, then walk the table again
+ * from @addr. Collecting stops faults (see hmm_pte_need_fault()), so faults
+ * past collected entries would otherwise be left to the caller's retry.
+ * Called with the pte table locked; on HMM_FAULT_PENDING it is unlocked.
+ */
+static int hmm_migrate_fault_ahead(struct mm_walk *walk, unsigned long addr,
+				   unsigned long end, pte_t *ptep,
+				   unsigned long *hmm_pfn)
+{
+	struct hmm_vma_walk *hmm_vma_walk = walk->private;
+	unsigned int required_fault = 0;
+	unsigned long start = addr;
+	pte_t *first = ptep;
 
-			if (softleaf_is_device_private(entry)) {
-				if (page_pgmap(softleaf_to_page(entry))->owner ==
-				    range->dev_private_owner)
-					break;
-			} else if (!softleaf_is_swap(entry) &&
-				   !softleaf_is_device_exclusive(entry)) {
-				break;
-			}
-		} else {
-			if (hmm_migrate_zero_hole(walk, pte))
-				break;
-			cpu_flags = pte_to_hmm_pfn_flags(range, pte);
-		}
-		if (!hmm_pte_need_fault(hmm_vma_walk, *hmm_pfn, cpu_flags))
+	if (hmm_vma_walk->collected ||
+	    !(hmm_vma_walk->range->default_flags & HMM_PFN_REQ_FAULT))
+		return 0;
+	for (; addr < end; addr += PAGE_SIZE, ptep++, hmm_pfn++) {
+		required_fault = hmm_migrate_pte_need_fault(walk, ptep_get(ptep),
+							    *hmm_pfn);
+		if (required_fault)
 			break;
 	}
-	return addr;
+	/* At @start hmm_vma_handle_pte() faults it itself */
+	if (!required_fault || addr == start)
+		return 0;
+	end = hmm_migrate_fault_end(walk, addr, end, ptep, hmm_pfn);
+	hmm_vma_walk_pte_unmap(hmm_vma_walk, first);
+	hmm_record_fault(addr, end, required_fault, walk);
+	/* Walk again from where this pte table was entered */
+	hmm_vma_walk->last = start;
+	return HMM_FAULT_PENDING;
 }
 
 static int hmm_vma_handle_pte(struct mm_walk *walk, unsigned long addr,
@@ -1729,6 +1773,10 @@ again:
 		if (ptep) {
 			lazy_mmu_mode_enable();
 			hmm_vma_walk->ptelocked = true;
+			r = hmm_migrate_fault_ahead(walk, addr, end, ptep,
+						    hmm_pfns);
+			if (r)
+				return r;
 		}
 	} else {
 		ptep = pte_offset_map(pmdp, addr);
@@ -1982,7 +2030,7 @@ static const struct mm_walk_ops hmm_walk_ops = {
 static int hmm_do_fault(struct mm_struct *mm,
 			struct hmm_vma_walk *hmm_vma_walk)
 {
-	unsigned long addr = hmm_vma_walk->last;
+	unsigned long addr = hmm_vma_walk->fault_start;
 	unsigned long end = hmm_vma_walk->fault_end;
 	unsigned int required_fault = hmm_vma_walk->required_fault;
 	unsigned int fault_flags = FAULT_FLAG_REMOTE;
