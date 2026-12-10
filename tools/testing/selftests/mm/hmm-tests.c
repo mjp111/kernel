@@ -3353,6 +3353,22 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_forkstorm, 1200)
 	close(fd);
 }
 
+/*
+ * Baseline: the four ways with nothing else touching the buffer, so only
+ * the walks differ. The old ways must be slower here; if not, the
+ * benchmark itself is off.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_quiet, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration with nothing else running (private pages,\n");
+	printf("no data copy, chunks redone until complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, 0, NULL, "quiet"), 0);
+	close(fd);
+}
+
 TEST_F_TIMEOUT(hmm, benchmark_thp_migration, 120)
 {
 	struct benchmark_results thp_results, regular_results;
