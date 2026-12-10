@@ -3155,7 +3155,15 @@ static void *mof_fork_fn(void *arg)
  * during all of it. A chunk zapped again after it was done is a later fault,
  * not part of this one, so there is no final snapshot.
  */
-static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
+/*
+ * How the buffer looks before a write migration: written by the CPU, never
+ * touched (first touch by the device), or written and then COW shared with
+ * a child that lives through the migration.
+ */
+enum mof_init { MOF_FILLED, MOF_UNTOUCHED, MOF_COW_CHILD };
+
+static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
+			 enum mof_init init, int nthreads,
 			 void *(*noise_fn)(void *), double *ms,
 			 unsigned long *retries, unsigned long *busy,
 			 unsigned long *gave_up)
@@ -3165,6 +3173,8 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 	struct mof_noise noise = { 0 };
 	struct hmm_buffer *buffer;
 	int started = 0, ret = -1;
+	int pipefd[2] = { -1, -1 };
+	pid_t child = -1;
 	unsigned long i;
 	double t0, t1;
 	int *ptr;
@@ -3175,8 +3185,27 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 		return -1;
 	if (madvise(buffer->ptr, size, MADV_NOHUGEPAGE))
 		goto out;
-	for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
-		ptr[i] = i;
+	if (init != MOF_UNTOUCHED)
+		for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+			ptr[i] = i;
+	if (init == MOF_COW_CHILD) {
+		/* The child keeps every page COW shared until told to exit */
+		if (pipe(pipefd))
+			goto out;
+		child = fork();
+		if (child < 0)
+			goto out;
+		if (child == 0) {
+			char c;
+
+			close(pipefd[1]);
+			while (read(pipefd[0], &c, 1) < 0 && errno == EINTR)
+				;
+			_exit(0);
+		}
+		close(pipefd[0]);
+		pipefd[0] = -1;
+	}
 
 	noise.ptr = buffer->ptr;
 	noise.npages = npages;
@@ -3205,6 +3234,12 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size, int nthreads,
 	*busy = buffer->faults >> 32;
 	*gave_up = buffer->cpages;
 out:
+	if (pipefd[0] >= 0)
+		close(pipefd[0]);
+	if (pipefd[1] >= 0)
+		close(pipefd[1]);	/* the child exits */
+	if (child > 0)
+		waitpid(child, NULL, 0);
 	hmm_buffer_free(buffer);
 	return ret;
 }
@@ -3219,8 +3254,8 @@ out:
  * check), chunks given up (all iterations), and how much less time the one
  * walk way took.
  */
-static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
-			    const char *title)
+static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
+			    void *(*noise_fn)(void *), const char *title)
 {
 	enum { WAYS = 4, ITERATIONS = 15 };
 	static const size_t sizes_mb[] = { 16, 64, 256 };
@@ -3253,7 +3288,8 @@ static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 			for (k = 0; k < WAYS; k++) {
 				unsigned int w = (i + k) % WAYS;
 
-				if (mof_kretry_ms(fd, cmds[w], size, nthreads,
+				if (mof_kretry_ms(fd, cmds[w], size, init,
+						  nthreads,
 						  noise_fn, &t[w][i], &r, &b, &g))
 					return -1;
 				rd[w][i] = r;
@@ -3323,13 +3359,13 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_noise_kretry, 1200)
 	printf("the device, as a driver does (private pages, no data copy,\n");
 	printf("median (min) of 15; redone = chunks redone, median; %ld CPUs)\n",
 	       ncpu);
-	ASSERT_EQ(mof_kretry_table(fd, 1, mof_noise_fn,
+	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 1, mof_noise_fn,
 				   "1 CPU thread"), 0);
 	if (many > 1) {
 		char title[32];
 
 		snprintf(title, sizeof(title), "%d CPU threads", many);
-		ASSERT_EQ(mof_kretry_table(fd, many, mof_noise_fn,
+		ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, many, mof_noise_fn,
 					   title), 0);
 	}
 	close(fd);
@@ -3347,7 +3383,7 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_forkstorm, 1200)
 	printf("\nWrite migration while a thread keeps forking short lived\n");
 	printf("children (private pages, no data copy, chunks redone until\n");
 	printf("complete, median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, 1, mof_fork_fn,
+	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 1, mof_fork_fn,
 				   "1 forking thread"), 0);
 	close(fd);
 }
@@ -3364,7 +3400,45 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_quiet, 1200)
 	ASSERT_GE(fd, 0);
 	printf("\nWrite migration with nothing else running (private pages,\n");
 	printf("no data copy, chunks redone until complete, median (min) of 15)\n");
-	ASSERT_EQ(mof_kretry_table(fd, 0, NULL, "quiet"), 0);
+	ASSERT_EQ(mof_kretry_table(fd, MOF_FILLED, 0, NULL, "quiet"), 0);
+	close(fd);
+}
+
+/*
+ * First touch: a buffer the CPU never wrote, written first by the device
+ * (an output buffer). The one walk way and Xe style collect the empty
+ * entries as holes; the fault first old ways allocate and zero a page for
+ * each, then migrate it away.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_first_touch, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of a buffer never touched by the CPU (no data\n");
+	printf("copy, chunks redone until complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_UNTOUCHED, 0, NULL, "first touch"),
+		  0);
+	close(fd);
+}
+
+/*
+ * COW shared: the buffer is written, then a child forks and lives through
+ * the migration, keeping every page COW shared. A write migration has to
+ * break the sharing: the one walk way faults and collects in one walk, the
+ * fault first old ways fault first; Xe style migrates the read-only pages,
+ * finds them read-only on the device, and moves them back.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_child, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of a buffer COW shared with a living child\n");
+	printf("(private pages, no data copy, chunks redone until complete,\n");
+	printf("median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_COW_CHILD, 0, NULL, "COW child"),
+		  0);
 	close(fd);
 }
 
