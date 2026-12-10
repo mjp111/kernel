@@ -3194,7 +3194,8 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
 			 enum mof_init init, int nthreads,
 			 void *(*noise_fn)(void *), double *ms,
 			 unsigned long *retries, unsigned long *busy,
-			 unsigned long *gave_up)
+			 unsigned long *gave_up, unsigned long *left,
+			 unsigned long *ro_own)
 {
 	unsigned long npages = size / sysconf(_SC_PAGESIZE);
 	struct mof_noise_thread threads[MOF_NOISE_THREADS_MAX];
@@ -3261,6 +3262,12 @@ static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
 	*retries = buffer->faults & 0xffffffffUL;
 	*busy = buffer->faults >> 32;
 	*gave_up = buffer->cpages;
+	/* Why rounds weren't done, in entries (benchmark stats ioctl) */
+	if (!ret) {
+		ret = hmm_dmirror_cmd(fd, HMM_DMIRROR_BENCH_STATS, buffer, 1);
+		*left = buffer->cpages;
+		*ro_own = buffer->faults;
+	}
 out:
 	if (pipefd[0] >= 0)
 		close(pipefd[0]);
@@ -3280,7 +3287,10 @@ out:
  * chunk is redone until it is. Median (min) of iterations, chunks redone
  * (median), -EBUSY retries inside a way (median; each redoes the chunk,
  * unseen by the done check), chunks given up after 100 tries (all
- * iterations), and how much less time the one walk way took.
+ * iterations), why rounds weren't done in entries (all iterations): left by
+ * the walk (not migrated, not on the device) or this device's own page
+ * read-only (never faulted by hmm_range_fault()), and how much less time the
+ * one walk way took.
  */
 static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 			    void *(*noise_fn)(void *), const char *title)
@@ -3299,16 +3309,19 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 	};
 	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], eb[WAYS][ITERATIONS];
 	double med[WAYS];
-	unsigned long r, b, g, gave_up[WAYS];
+	unsigned long r, b, g, lf = 0, ro = 0;
+	unsigned long gave_up[WAYS], left[WAYS], ro_own[WAYS];
 	unsigned int s, i, k;
 
 	printf("\n%s\n", title);
-	printf("  size   | way                            |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
-	printf("----------------------------------------------------------------------------------------------------\n");
+	printf("  size   | way                            |   ms   (min)    | redone | -EBUSY | given up |   left | RO own | one walk\n");
+	printf("----------------------------------------------------------------------------------------------------------------------\n");
 	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
 		size_t size = sizes_mb[s] << 20;
 
 		memset(gave_up, 0, sizeof(gave_up));
+		memset(left, 0, sizeof(left));
+		memset(ro_own, 0, sizeof(ro_own));
 		for (i = 0; i < ITERATIONS; i++) {
 			/* Rotate the order so none always runs first */
 			for (k = 0; k < WAYS; k++) {
@@ -3316,8 +3329,11 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 
 				if (mof_kretry_ms(fd, cmds[w], size, init,
 						  nthreads,
-						  noise_fn, &t[w][i], &r, &b, &g))
+						  noise_fn, &t[w][i], &r, &b, &g,
+						  &lf, &ro))
 					return -1;
+				left[w] += lf;
+				ro_own[w] += ro;
 				rd[w][i] = r;
 				eb[w][i] = b;
 				gave_up[w] += g;
@@ -3330,10 +3346,11 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 				printf(" %4zu MB ", sizes_mb[s]);
 			else
 				printf("         ");
-			printf("| %-30s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
+			printf("| %-30s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu | %6lu | %6lu |",
 			       names[k], med[k], t[k][0],
 			       mof_median(rd[k], ITERATIONS),
-			       mof_median(eb[k], ITERATIONS), gave_up[k]);
+			       mof_median(eb[k], ITERATIONS), gave_up[k],
+			       left[k], ro_own[k]);
 			if (k < WAYS - 1)
 				printf(" %+5.1f%%\n",
 				       (med[k] - med[WAYS - 1]) / med[k] * 100.0);
