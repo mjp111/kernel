@@ -2924,8 +2924,8 @@ cleanup:
  */
 /*
  * Benchmark (private, not for upstream): migrate a COW shared buffer to the
- * device for write, the old way (faulting hmm_range_fault(), then
- * migrate_vma_setup() walking again) and the one walk way
+ * device for write, as sequence 1 of the cover letter (faulting
+ * hmm_range_fault(), then migrate_vma_setup() walking again) and the one walk way
  * (HMM_PFN_REQ_MIGRATE). Wall time of the whole ioctl, as MB/s.
  */
 static double mof_now_ms(void)
@@ -3049,7 +3049,7 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow, 1200)
 
 	for (c = 0; c < ARRAY_SIZE(cases); c++) {
 		printf("\n%s\n", cases[c].name);
-		printf("  size   | old way              | one walk             | improvement\n");
+		printf("  size   | seq 1                | one walk             | improvement\n");
 		printf("---------------------------------------------------------------------\n");
 		int fd = cases[c].nocopy ? nocopy_fd : self->fd;
 
@@ -3060,9 +3060,9 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow, 1200)
 			for (i = 0; i < ITERATIONS; i++) {
 				unsigned long first = (i & 1) ?
 					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV :
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV;
+					HMM_DMIRROR_MIGRATE_SEQ1_WRITE_TO_DEV;
 				unsigned long second = (i & 1) ?
-					HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV :
+					HMM_DMIRROR_MIGRATE_SEQ1_WRITE_TO_DEV :
 					HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV;
 				double *t1 = (i & 1) ? &mof[i] : &legacy[i];
 				double *t2 = (i & 1) ? &legacy[i] : &mof[i];
@@ -3246,30 +3246,27 @@ out:
 
 /*
  * One table: at each size, the two sequences of the cover letter and the one
- * walk way. Sequence 1 faults, then migrates (two walks, mapping from the
- * migration), and with a lookup to map from as drivers do (three walks, one
- * mmap lock hold). Sequence 2 migrates, then faults and looks up, and retries
- * what isn't migrated, as drm_pagemap/drm_gpusvm users (Xe) do it (separate
- * lock holds, 3 tries). Median (min) of iterations, chunks redone (median), -EBUSY
- * retries inside a way (median; each redoes the chunk, unseen by the done
- * check), chunks given up (all iterations), and how much less time the one
- * walk way took.
+ * walk way, each under one mmap lock hold. Sequence 1 faults, then migrates.
+ * Sequence 2 migrates, and if anything is left, faults and migrates again.
+ * Each checks that the whole chunk is on the device and writable, and the
+ * chunk is redone until it is. Median (min) of iterations, chunks redone
+ * (median), -EBUSY retries inside a way (median; each redoes the chunk,
+ * unseen by the done check), chunks given up after 100 tries (all
+ * iterations), and how much less time the one walk way took.
  */
 static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 			    void *(*noise_fn)(void *), const char *title)
 {
-	enum { WAYS = 4, ITERATIONS = 15 };
+	enum { WAYS = 3, ITERATIONS = 15 };
 	static const size_t sizes_mb[] = { 16, 64, 256 };
 	static const unsigned long cmds[WAYS] = {
-		HMM_DMIRROR_MIGRATE_TWOWALK_WRITE_TO_DEV,
-		HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
-		HMM_DMIRROR_MIGRATE_XESTYLE_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_SEQ1_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_SEQ2_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
 	};
 	static const char * const names[WAYS] = {
 		"seq 1: fault, migrate",
-		"seq 1 + lookup",
-		"seq 2: migrate, fault (Xe)",
+		"seq 2: migrate, fault, migrate",
 		"one walk",
 	};
 	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], eb[WAYS][ITERATIONS];
@@ -3278,8 +3275,8 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 	unsigned int s, i, k;
 
 	printf("\n%s\n", title);
-	printf("  size   | way                        |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
-	printf("------------------------------------------------------------------------------------------------\n");
+	printf("  size   | way                            |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
+	printf("----------------------------------------------------------------------------------------------------\n");
 	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
 		size_t size = sizes_mb[s] << 20;
 
@@ -3305,7 +3302,7 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 				printf(" %4zu MB ", sizes_mb[s]);
 			else
 				printf("         ");
-			printf("| %-26s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
+			printf("| %-30s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
 			       names[k], med[k], t[k][0],
 			       mof_median(rd[k], ITERATIONS),
 			       mof_median(eb[k], ITERATIONS), gave_up[k]);
@@ -3427,8 +3424,8 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_first_touch, 1200)
  * COW shared: the buffer is written, then a child forks and lives through
  * the migration, keeping every page COW shared. A write migration has to
  * break the sharing: the one walk way faults and collects in one walk,
- * sequence 1 faults first; sequence 2 (as Xe) migrates the read-only pages,
- * finds them read-only on the device, and moves them back.
+ * sequence 1 faults first; sequence 2 collects the read-only pages, has to
+ * leave them, and faults and migrates again.
  */
 TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_child, 1200)
 {
