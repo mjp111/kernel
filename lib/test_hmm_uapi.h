@@ -45,6 +45,8 @@ struct hmm_dmirror_cmd {
 #define HMM_DMIRROR_MIGRATE_SEQ1_WRITE_TO_DEV	_IOWR('H', 0x0c, struct hmm_dmirror_cmd)
 /* Benchmark only: the same write migration as sequence 2 of the cover letter */
 #define HMM_DMIRROR_MIGRATE_SEQ2_WRITE_TO_DEV	_IOWR('H', 0x0d, struct hmm_dmirror_cmd)
+/* Benchmark only: entries left by the walk (cpages) and own read-only (faults) */
+#define HMM_DMIRROR_BENCH_STATS		_IOWR('H', 0x0e, struct hmm_dmirror_cmd)
 
 #define HMM_DMIRROR_FLAG_FAIL_ALLOC	(1ULL << 0)
 /* Benchmark only: migrate without copying data or reading it back */
