@@ -3207,36 +3207,45 @@ out:
 }
 
 /*
- * One table: at each size, the old way (fault, migrate, look up, one mmap
- * lock hold), the old way as drm_pagemap/drm_gpusvm users (Xe) do it
- * (migrate, then fault and look up, separate lock holds) and the one walk
- * way. Median (min) of iterations, chunks redone; improvement of the one
- * walk way over each.
+ * One table: at each size, the old way in three walks under one mmap lock
+ * hold (fault, migrate, look up), the old way in two walks (fault, migrate,
+ * map from the migration), the old way as drm_pagemap/drm_gpusvm users (Xe)
+ * do it (migrate, then fault and look up, separate lock holds) and the one
+ * walk way. Median (min) of iterations, chunks redone (median), chunks given
+ * up (all iterations), and how much less time the one walk way took.
  */
 static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 			    const char *title)
 {
+	enum { WAYS = 4, ITERATIONS = 15 };
 	static const size_t sizes_mb[] = { 16, 64, 256 };
-	static const unsigned long cmds[3] = {
+	static const unsigned long cmds[WAYS] = {
 		HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_TWOWALK_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_XESTYLE_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
 	};
-	enum { ITERATIONS = 15 };
-	double t[3][ITERATIONS], rd[3][ITERATIONS], med[3];
-	unsigned long r, g, gave_up[3] = { 0 };
+	static const char * const names[WAYS] = {
+		"old, 3 walks, one hold",
+		"old, 2 walks, one hold",
+		"old, Xe style (3 tries)",
+		"one walk",
+	};
+	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], med[WAYS];
+	unsigned long r, g, gave_up[WAYS];
 	unsigned int s, i, k;
 
 	printf("\n%s\n", title);
-	printf("  size   | old, one hold:   ms  redone | old, Xe style:   ms  redone | one walk:   ms  redone | vs old  vs Xe\n");
-	printf("------------------------------------------------------------------------------------------------------------\n");
+	printf("  size   | way                     |   ms   (min)    | redone | given up | one walk\n");
+	printf("------------------------------------------------------------------------------------\n");
 	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
 		size_t size = sizes_mb[s] << 20;
 
+		memset(gave_up, 0, sizeof(gave_up));
 		for (i = 0; i < ITERATIONS; i++) {
 			/* Rotate the order so none always runs first */
-			for (k = 0; k < 3; k++) {
-				unsigned int w = (i + k) % 3;
+			for (k = 0; k < WAYS; k++) {
+				unsigned int w = (i + k) % WAYS;
 
 				if (mof_kretry_ms(fd, cmds[w], size, nthreads,
 						  noise_fn, &t[w][i], &r, &g))
@@ -3245,20 +3254,22 @@ static int mof_kretry_table(int fd, int nthreads, void *(*noise_fn)(void *),
 				gave_up[w] += g;
 			}
 		}
-		for (k = 0; k < 3; k++)
+		for (k = 0; k < WAYS; k++)
 			med[k] = mof_median(t[k], ITERATIONS);
-		printf(" %4zu MB | %8.2f (%7.2f) %6.0f | %8.2f (%7.2f) %6.0f | %7.2f (%7.2f) %4.0f | %+5.1f%% %+5.1f%%\n",
-		       sizes_mb[s],
-		       med[0], t[0][0], mof_median(rd[0], ITERATIONS),
-		       med[1], t[1][0], mof_median(rd[1], ITERATIONS),
-		       med[2], t[2][0], mof_median(rd[2], ITERATIONS),
-		       (med[0] - med[2]) / med[0] * 100.0,
-		       (med[1] - med[2]) / med[1] * 100.0);
-		/* Chunks left in RAM after the retries (all runs at this size) */
-		if (gave_up[0] || gave_up[1] || gave_up[2])
-			printf("         | chunks given up: %lu                | %lu (as Xe after 3 tries) | %lu\n",
-			       gave_up[0], gave_up[1], gave_up[2]);
-		gave_up[0] = gave_up[1] = gave_up[2] = 0;
+		for (k = 0; k < WAYS; k++) {
+			if (k == 0)
+				printf(" %4zu MB ", sizes_mb[s]);
+			else
+				printf("         ");
+			printf("| %-23s | %7.2f (%7.2f) | %6.0f | %8lu |",
+			       names[k], med[k], t[k][0],
+			       mof_median(rd[k], ITERATIONS), gave_up[k]);
+			if (k < WAYS - 1)
+				printf(" %+5.1f%%\n",
+				       (med[k] - med[WAYS - 1]) / med[k] * 100.0);
+			else
+				printf("\n");
+		}
 	}
 	return 0;
 }
