@@ -98,6 +98,9 @@ struct dmirror {
 	struct task_struct		*migrating;
 	/* One ioctl at a time: none runs during a migration of this dmirror */
 	struct mutex			ioctl_mutex;
+	/* Benchmark: pfns of pages already on the device, -EBUSY retries */
+	unsigned long			*bench_pfns;
+	unsigned long			bench_busy;
 };
 
 /*
@@ -1458,8 +1461,10 @@ static bool dmirror_bench_page_done(struct dmirror *dmirror, struct page *page)
 
 /*
  * Pages the walk found already on this device, from hmm_pfns[] before
- * migrate_hmm_range_setup() turns them into src[] (zeroing what it doesn't
- * collect). A chunk is at most PFNS_ARRAY_SIZE entries.
+ * migrate_hmm_range_setup() or migrate_vma_setup() turns them into src[]
+ * (zeroing what it doesn't collect). Their pfns are saved, to map them as a
+ * driver must: the device may have no mapping for them (that may be why it
+ * faulted). A chunk is at most PFNS_ARRAY_SIZE entries.
  */
 static void dmirror_bench_ondev(struct dmirror *dmirror,
 				const unsigned long *hmm_pfns,
@@ -1476,8 +1481,49 @@ static void dmirror_bench_ondev(struct dmirror *dmirror,
 		if ((hmm_pfns[i] & HMM_PFN_VALID) &&
 		    (hmm_pfns[i] & HMM_PFN_WRITE) &&
 		    !(hmm_pfns[i] & HMM_PFN_MIGRATE) &&
-		    dmirror_bench_page_done(dmirror, hmm_pfn_to_page(hmm_pfns[i])))
+		    dmirror_bench_page_done(dmirror, hmm_pfn_to_page(hmm_pfns[i]))) {
 			__set_bit(i, ondev);
+			dmirror->bench_pfns[i] = hmm_pfns[i];
+		}
+}
+
+/*
+ * Map the pages saved above, writable, after mmu_interval_read_retry() of the
+ * walk that found them (dmirror->mutex held), as dmirror_do_fault() would.
+ */
+static int dmirror_bench_map_ondev(struct dmirror *dmirror, unsigned long start,
+				   unsigned long npages,
+				   const unsigned long *ondev)
+{
+	unsigned long i;
+
+	for_each_set_bit(i, ondev, npages) {
+		struct page *page = hmm_pfn_to_page(dmirror->bench_pfns[i]);
+		void *entry;
+
+		if (is_device_private_page(page)) {
+			struct folio *folio = page_folio(page);
+			struct page *rpage = BACKING_PAGE(folio_page(folio, 0));
+
+			page = folio_page(page_folio(rpage),
+					  folio_page_idx(folio, page));
+		}
+		entry = xa_tag_pointer(page, DPT_XA_TAG_WRITE);
+		entry = xa_store(&dmirror->pt, (start >> PAGE_SHIFT) + i, entry,
+				 GFP_ATOMIC);
+		if (xa_is_err(entry))
+			return xa_err(entry);
+	}
+	return 0;
+}
+
+/* Benchmark: an -EBUSY to retry; counted, to show the hidden redos */
+static bool dmirror_bench_busy(struct dmirror *dmirror, int ret)
+{
+	if (ret != -EBUSY)
+		return false;
+	dmirror->bench_busy++;
+	return true;
 }
 
 /* From a migration's src[] after migrate_vma_pages(), and the bitmap above */
@@ -1556,12 +1602,17 @@ static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range
 			ret = -EBUSY;
 		else
 			ret = __dmirror_migrate_map_locked(migrate, dmirror);
+		if (!ret)
+			ret = dmirror_bench_map_ondev(dmirror, range->start,
+					(range->end - range->start) >> PAGE_SHIFT,
+					ondev);
 		mutex_unlock(&dmirror->mutex);
 
 		migrate_vma_finalize(migrate);
 unlock:
 		mmap_read_unlock(dmirror->notifier.mm);
-	} while (ret == -EBUSY && !time_after(jiffies, timeout));
+	} while (dmirror_bench_busy(dmirror, ret) &&
+		 !time_after(jiffies, timeout));
 	WRITE_ONCE(dmirror->migrating, NULL);
 
 	return ret;
@@ -1634,7 +1685,8 @@ static int do_fault_then_migrate(struct dmirror *dmirror,
 				(range->end - range->start) >> PAGE_SHIFT);
 unlock:
 		mmap_read_unlock(mm);
-	} while (ret == -EBUSY && !time_after(jiffies, timeout));
+	} while (dmirror_bench_busy(dmirror, ret) &&
+		 !time_after(jiffies, timeout));
 	WRITE_ONCE(dmirror->migrating, NULL);
 
 	return ret;
@@ -1697,12 +1749,16 @@ static int do_fault_then_migrate_2walk(struct dmirror *dmirror,
 			ret = -EBUSY;
 		else
 			ret = __dmirror_migrate_map_locked(migrate, dmirror);
+		if (!ret)
+			ret = dmirror_bench_map_ondev(dmirror, range->start,
+						      npages, ondev);
 		mutex_unlock(&dmirror->mutex);
 
 		migrate_vma_finalize(migrate);
 unlock:
 		mmap_read_unlock(mm);
-	} while (ret == -EBUSY && !time_after(jiffies, timeout));
+	} while (dmirror_bench_busy(dmirror, ret) &&
+		 !time_after(jiffies, timeout));
 	WRITE_ONCE(dmirror->migrating, NULL);
 
 	return ret;
@@ -1811,7 +1867,8 @@ static int do_migrate_then_fault(struct dmirror *dmirror,
 							npages);
 		}
 		mmap_read_unlock(mm);
-	} while (ret == -EBUSY && !time_after(jiffies, timeout));
+	} while (dmirror_bench_busy(dmirror, ret) &&
+		 !time_after(jiffies, timeout));
 	WRITE_ONCE(dmirror->migrating, NULL);
 
 	return ret;
@@ -1850,6 +1907,10 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 				 GFP_KERNEL | __GFP_NOFAIL);
 	dst_pfns = kvzalloc_objs(*dst_pfns, PFNS_ARRAY_SIZE,
 				 GFP_KERNEL | __GFP_NOFAIL);
+	dmirror->bench_pfns = kvzalloc_objs(*dmirror->bench_pfns,
+					    PFNS_ARRAY_SIZE,
+					    GFP_KERNEL | __GFP_NOFAIL);
+	dmirror->bench_busy = 0;
 
 	migrate.pgmap_owner = dmirror->mdevice;
 	migrate.src = src_pfns;
@@ -1921,7 +1982,10 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 			goto out_mmput;
 	}
 
-	cmd->faults = retries;	/* benchmark: chunks redone */
+	/* Benchmark: chunks redone, and -EBUSY retries in the upper half */
+	cmd->faults = retries;
+	if (bench_retry)
+		cmd->faults |= (__u64)dmirror->bench_busy << 32;
 
 	/*
 	 * Benchmark: no read-back; the caller checks with a snapshot. With the
@@ -1967,6 +2031,8 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 out_mmput:
 	kvfree(src_pfns);
 	kvfree(dst_pfns);
+	kvfree(dmirror->bench_pfns);
+	dmirror->bench_pfns = NULL;
 	mmput(dmirror->notifier.mm);
 out:
 	return ret;
