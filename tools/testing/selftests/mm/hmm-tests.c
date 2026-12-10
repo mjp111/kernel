@@ -3152,6 +3152,32 @@ static void *mof_fork_fn(void *arg)
 }
 
 /*
+ * Busy system: each thread takes one role by its number. The first keeps
+ * forking (pages turn read-only), the second keeps doing MADV_DONTNEED on
+ * random pages without writing them (entries turn empty), the third keeps
+ * writing random pages (migrated pages come back to RAM, empty ones fill).
+ */
+static void *mof_busy_fn(void *arg)
+{
+	struct mof_noise_thread *t = arg;
+	struct mof_noise *n = t->n;
+	unsigned int role = (t->seed - 1) % 3;
+
+	if (role == 0)
+		return mof_fork_fn(arg);
+	while (!n->stop) {
+		unsigned long i = rand_r(&t->seed) % n->npages;
+		char *p = n->ptr + i * n->page_size;
+
+		if (role == 1)
+			madvise(p, n->page_size, MADV_DONTNEED);
+		else
+			*(volatile char *)p = 1;
+	}
+	return NULL;
+}
+
+/*
  * Migrate with the completeness retry done in the kernel per chunk, as a
  * driver's fault handler does: one ioctl, with the interference running
  * during all of it. A chunk zapped again after it was done is a later fault,
@@ -3447,6 +3473,28 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_concurrent_unmap, 1200)
 		ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, many, mof_unmap_fn,
 					   title), 0);
 	}
+	close(fd);
+}
+
+/*
+ * Busy system: while the buffer is migrated for write, one thread keeps
+ * forking, one keeps unmapping random pages and one keeps writing random
+ * pages, so the range holds read-only, empty and present pages at once.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_busy, 1200)
+{
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	if (ncpu < 4)
+		printf("\n(only %ld CPUs: the three threads share them)\n", ncpu);
+	printf("\nWrite migration of present pages on a busy system (one thread\n");
+	printf("forks, one does MADV_DONTNEED on random pages, one writes random\n");
+	printf("pages; no data copy, chunks redone until complete, median (min)\n");
+	printf("of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 3, mof_busy_fn,
+				   "busy system, 3 threads"), 0);
 	close(fd);
 }
 
