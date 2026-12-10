@@ -3246,11 +3246,12 @@ out:
 }
 
 /*
- * One table: at each size, the old way in three walks under one mmap lock
- * hold (fault, migrate, look up), the old way in two walks (fault, migrate,
- * map from the migration), the old way as drm_pagemap/drm_gpusvm users (Xe)
- * do it (migrate, then fault and look up, separate lock holds) and the one
- * walk way. Median (min) of iterations, chunks redone (median), -EBUSY
+ * One table: at each size, the two sequences of the cover letter and the one
+ * walk way. Sequence 1 faults, then migrates (two walks, mapping from the
+ * migration), and with a lookup to map from as drivers do (three walks, one
+ * mmap lock hold). Sequence 2 migrates, then faults and looks up, and retries
+ * what isn't migrated, as drm_pagemap/drm_gpusvm users (Xe) do it (separate
+ * lock holds, 3 tries). Median (min) of iterations, chunks redone (median), -EBUSY
  * retries inside a way (median; each redoes the chunk, unseen by the done
  * check), chunks given up (all iterations), and how much less time the one
  * walk way took.
@@ -3261,15 +3262,15 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 	enum { WAYS = 4, ITERATIONS = 15 };
 	static const size_t sizes_mb[] = { 16, 64, 256 };
 	static const unsigned long cmds[WAYS] = {
-		HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_TWOWALK_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_LEGACY_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_XESTYLE_WRITE_TO_DEV,
 		HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
 	};
 	static const char * const names[WAYS] = {
-		"old, 3 walks, one hold",
-		"old, 2 walks, one hold",
-		"old, Xe style (3 tries)",
+		"seq 1: fault, migrate",
+		"seq 1 + lookup",
+		"seq 2: migrate, fault (Xe)",
 		"one walk",
 	};
 	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], eb[WAYS][ITERATIONS];
@@ -3278,8 +3279,8 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 	unsigned int s, i, k;
 
 	printf("\n%s\n", title);
-	printf("  size   | way                     |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
-	printf("---------------------------------------------------------------------------------------------\n");
+	printf("  size   | way                        |   ms   (min)    | redone | -EBUSY | given up | one walk\n");
+	printf("------------------------------------------------------------------------------------------------\n");
 	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
 		size_t size = sizes_mb[s] << 20;
 
@@ -3305,7 +3306,7 @@ static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
 				printf(" %4zu MB ", sizes_mb[s]);
 			else
 				printf("         ");
-			printf("| %-23s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
+			printf("| %-26s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu |",
 			       names[k], med[k], t[k][0],
 			       mof_median(rd[k], ITERATIONS),
 			       mof_median(eb[k], ITERATIONS), gave_up[k]);
@@ -3391,7 +3392,7 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_forkstorm, 1200)
 
 /*
  * Baseline: the four ways with nothing else touching the buffer, so only
- * the walks differ. The old ways must be slower here; if not, the
+ * the walks differ. Both sequences must be slower here; if not, the
  * benchmark itself is off.
  */
 TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_quiet, 1200)
@@ -3407,8 +3408,8 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_quiet, 1200)
 
 /*
  * First touch: a buffer the CPU never wrote, written first by the device
- * (an output buffer). The one walk way and Xe style collect the empty
- * entries as holes; the fault first old ways allocate and zero a page for
+ * (an output buffer). The one walk way and sequence 2 collect the empty
+ * entries as holes; sequence 1 (fault first) allocates and zeroes a page for
  * each, then migrate it away.
  */
 TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_first_touch, 1200)
@@ -3426,8 +3427,8 @@ TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_first_touch, 1200)
 /*
  * COW shared: the buffer is written, then a child forks and lives through
  * the migration, keeping every page COW shared. A write migration has to
- * break the sharing: the one walk way faults and collects in one walk, the
- * fault first old ways fault first; Xe style migrates the read-only pages,
+ * break the sharing: the one walk way faults and collects in one walk,
+ * sequence 1 faults first; sequence 2 (as Xe) migrates the read-only pages,
  * finds them read-only on the device, and moves them back.
  */
 TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_child, 1200)
