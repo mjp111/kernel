@@ -101,6 +101,14 @@ struct dmirror {
 	/* Benchmark: pfns of pages already on the device, -EBUSY retries */
 	unsigned long			*bench_pfns;
 	unsigned long			bench_busy;
+	/*
+	 * Benchmark: why rounds weren't done, in entries: left by the walk
+	 * (not collected, not on the device), or this device's own page
+	 * read-only (never faulted by hmm_range_fault()).
+	 */
+	DECLARE_BITMAP(bench_roown, PFNS_ARRAY_SIZE);
+	unsigned long			bench_left;
+	unsigned long			bench_ro_own;
 };
 
 /*
@@ -1473,6 +1481,7 @@ static void dmirror_bench_ondev(struct dmirror *dmirror,
 	unsigned long i;
 
 	bitmap_zero(ondev, PFNS_ARRAY_SIZE);
+	bitmap_zero(dmirror->bench_roown, PFNS_ARRAY_SIZE);
 	/*
 	 * For a write migration, a page already on the device counts only if
 	 * writable: after a fork it is read-only (COW shared) and not done.
@@ -1484,7 +1493,28 @@ static void dmirror_bench_ondev(struct dmirror *dmirror,
 		    dmirror_bench_page_done(dmirror, hmm_pfn_to_page(hmm_pfns[i]))) {
 			__set_bit(i, ondev);
 			dmirror->bench_pfns[i] = hmm_pfns[i];
+		} else if ((hmm_pfns[i] & HMM_PFN_VALID) &&
+			   !(hmm_pfns[i] & HMM_PFN_WRITE) &&
+			   dmirror_bench_page_done(dmirror,
+					hmm_pfn_to_page(hmm_pfns[i]))) {
+			__set_bit(i, dmirror->bench_roown);
 		}
+}
+
+/* Benchmark: count why a round wasn't done, from the bitmaps above */
+static void dmirror_bench_why(struct dmirror *dmirror, const unsigned long *src,
+			      unsigned long npages, const unsigned long *ondev)
+{
+	unsigned long i;
+
+	for (i = 0; i < npages; i++) {
+		if ((src[i] & MIGRATE_PFN_MIGRATE) || test_bit(i, ondev))
+			continue;
+		if (test_bit(i, dmirror->bench_roown))
+			dmirror->bench_ro_own++;
+		else
+			dmirror->bench_left++;
+	}
 }
 
 /*
@@ -1577,6 +1607,9 @@ static int do_fault_and_migrate(struct dmirror *dmirror, struct hmm_range *range
 		migrate_vma_pages(migrate);
 		/* The driver check: from this same walk */
 		*done = dmirror_bench_migrated_all(migrate->src,
+				(range->end - range->start) >> PAGE_SHIFT, ondev);
+		if (!*done)
+			dmirror_bench_why(dmirror, migrate->src,
 				(range->end - range->start) >> PAGE_SHIFT, ondev);
 
 		mutex_lock(&dmirror->mutex);
@@ -1703,6 +1736,8 @@ static int do_seq1(struct dmirror *dmirror, struct hmm_range *range,
 		if (ret)
 			goto unlock;
 		*done = dmirror_bench_migrated_all(migrate->src, npages, ondev);
+		if (!*done)
+			dmirror_bench_why(dmirror, migrate->src, npages, ondev);
 		ret = dmirror_seq_map(dmirror, &fault, migrate, npages, ondev);
 		migrate_vma_finalize(migrate);
 unlock:
@@ -1742,6 +1777,7 @@ static int do_seq2(struct dmirror *dmirror, struct hmm_range *range,
 	WRITE_ONCE(dmirror->migrating, current);
 	do {
 		bitmap_zero(ondev, PFNS_ARRAY_SIZE);
+		bitmap_zero(dmirror->bench_roown, PFNS_ARRAY_SIZE);
 		fault.notifier_seq = mmu_interval_read_begin(fault.notifier);
 		mmap_read_lock(mm);
 
@@ -1752,6 +1788,9 @@ static int do_seq2(struct dmirror *dmirror, struct hmm_range *range,
 		if (!rest) {
 			*done = dmirror_bench_migrated_all(migrate->src, npages,
 							   ondev);
+			if (!*done)
+				dmirror_bench_why(dmirror, migrate->src, npages,
+						  ondev);
 			ret = dmirror_seq_map(dmirror, &fault, migrate, npages,
 					      ondev);
 			migrate_vma_finalize(migrate);
@@ -1774,6 +1813,8 @@ static int do_seq2(struct dmirror *dmirror, struct hmm_range *range,
 		if (ret)
 			goto unlock;
 		*done = dmirror_bench_migrated_all(migrate->src, npages, ondev);
+		if (!*done)
+			dmirror_bench_why(dmirror, migrate->src, npages, ondev);
 		ret = dmirror_seq_map(dmirror, &fault, migrate, npages, ondev);
 		migrate_vma_finalize(migrate);
 unlock:
@@ -1822,6 +1863,8 @@ static int dmirror_fault_and_migrate_to_device(struct dmirror *dmirror,
 					    PFNS_ARRAY_SIZE,
 					    GFP_KERNEL | __GFP_NOFAIL);
 	dmirror->bench_busy = 0;
+	dmirror->bench_left = 0;
+	dmirror->bench_ro_own = 0;
 
 	migrate.pgmap_owner = dmirror->mdevice;
 	migrate.src = src_pfns;
@@ -2254,6 +2297,12 @@ static long dmirror_fops_unlocked_ioctl(struct file *filp,
 		break;
 	case HMM_DMIRROR_FLAGS:
 		dmirror->flags = cmd.npages;
+		ret = 0;
+		break;
+	case HMM_DMIRROR_BENCH_STATS:
+		/* Benchmark: why rounds of the last migration weren't done */
+		cmd.cpages = dmirror->bench_left;
+		cmd.faults = dmirror->bench_ro_own;
 		ret = 0;
 		break;
 	case HMM_DMIRROR_READ_UNLOCKED:
