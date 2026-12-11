@@ -1757,7 +1757,7 @@ static int do_seq1(struct dmirror *dmirror, struct hmm_range *range,
 	fault.migrate = NULL;
 	fault.default_flags &= ~HMM_PFN_REQ_MIGRATE;
 
-	WRITE_ONCE(dmirror->migrating, current);
+	dmirror_migrate_begin(dmirror);
 	do {
 		fault.notifier_seq = mmu_interval_read_begin(fault.notifier);
 		mmap_read_lock(mm);
@@ -1781,7 +1781,7 @@ unlock:
 		mmap_read_unlock(mm);
 	} while (dmirror_bench_busy(dmirror, ret) &&
 		 !time_after(jiffies, timeout));
-	WRITE_ONCE(dmirror->migrating, NULL);
+	dmirror_migrate_end(dmirror);
 
 	return ret;
 }
@@ -1811,7 +1811,7 @@ static int do_seq2(struct dmirror *dmirror, struct hmm_range *range,
 	fault.migrate = NULL;
 	fault.default_flags &= ~HMM_PFN_REQ_MIGRATE;
 
-	WRITE_ONCE(dmirror->migrating, current);
+	dmirror_migrate_begin(dmirror);
 	do {
 		bitmap_zero(ondev, PFNS_ARRAY_SIZE);
 		bitmap_zero(dmirror->bench_roown, PFNS_ARRAY_SIZE);
@@ -1858,7 +1858,7 @@ unlock:
 		mmap_read_unlock(mm);
 	} while (dmirror_bench_busy(dmirror, ret) &&
 		 !time_after(jiffies, timeout));
-	WRITE_ONCE(dmirror->migrating, NULL);
+	dmirror_migrate_end(dmirror);
 
 	return ret;
 }
