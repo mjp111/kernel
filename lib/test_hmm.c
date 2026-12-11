@@ -1295,6 +1295,8 @@ static int dmirror_migrate_to_system(struct dmirror *dmirror,
 
 	cmd->cpages = 0;
 	mmap_read_lock(mm);
+	/* DIAGNOSTIC ONLY: skip our own MIGRATE invalidation, as before 11 */
+	WRITE_ONCE(dmirror->migrating, current);
 	for (addr = start; addr < end; addr = next) {
 		vma = vma_lookup(mm, addr);
 		if (!vma || !(vma->vm_flags & VM_READ)) {
@@ -1329,6 +1331,7 @@ static int dmirror_migrate_to_system(struct dmirror *dmirror,
 		migrate_vma_finalize(&args);
 	}
 out:
+	WRITE_ONCE(dmirror->migrating, NULL);
 	mmap_read_unlock(mm);
 	mmput(mm);
 	kvfree(src_pfns);
