@@ -2920,6 +2920,458 @@ cleanup:
 	return ret;
 }
 
+/* Benchmarks (not for upstream): wall time helpers */
+static double mof_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static int mof_cmp_double(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return (x > y) - (x < y);
+}
+
+static double mof_median(double *v, unsigned int n)
+{
+	qsort(v, n, sizeof(double), mof_cmp_double);
+	return v[n / 2];
+}
+
+/*
+ * Interference: CPU threads keep zapping random pages and writing them again
+ * (the zap frees the page, also one already on the device, and the write
+ * faults in a fresh system page).
+ */
+#define MOF_NOISE_THREADS_MAX 4
+
+struct mof_noise {
+	char *ptr;
+	unsigned long npages;
+	size_t page_size;
+	volatile int stop;
+};
+
+struct mof_noise_thread {
+	struct mof_noise *n;
+	pthread_t thread;
+	unsigned int seed;
+};
+
+/* Concurrent unmap and write: MADV_DONTNEED a random page, then write it */
+static void *mof_unmap_fn(void *arg)
+{
+	struct mof_noise_thread *t = arg;
+	struct mof_noise *n = t->n;
+
+	while (!n->stop) {
+		unsigned long i = rand_r(&t->seed) % n->npages;
+		char *p = n->ptr + i * n->page_size;
+
+		madvise(p, n->page_size, MADV_DONTNEED);
+		*(volatile char *)p = 1;
+	}
+	return NULL;
+}
+
+static void mof_noise_stop(struct mof_noise *n, struct mof_noise_thread *t,
+			   int started)
+{
+	int k;
+
+	n->stop = 1;
+	for (k = 0; k < started; k++)
+		pthread_join(t[k].thread, NULL);
+}
+
+/*
+ * Concurrent fork(): keep forking short lived children. Each fork write protects
+ * the whole range (COW sharing until the child exits), so a write migration
+ * has to fault the pages for write again.
+ */
+static void *mof_fork_fn(void *arg)
+{
+	struct mof_noise_thread *t = arg;
+
+	while (!t->n->stop) {
+		pid_t pid = fork();
+
+		if (pid == 0)
+			_exit(0);
+		if (pid > 0)
+			waitpid(pid, NULL, 0);
+	}
+	return NULL;
+}
+
+/*
+ * Busy system: each thread takes one role by its number. The first keeps
+ * forking (pages turn read-only), the second keeps doing MADV_DONTNEED on
+ * random pages without writing them (entries turn empty), the third keeps
+ * writing random pages (migrated pages come back to RAM, empty ones fill).
+ */
+static void *mof_busy_fn(void *arg)
+{
+	struct mof_noise_thread *t = arg;
+	struct mof_noise *n = t->n;
+	unsigned int role = (t->seed - 1) % 3;
+
+	if (role == 0)
+		return mof_fork_fn(arg);
+	while (!n->stop) {
+		unsigned long i = rand_r(&t->seed) % n->npages;
+		char *p = n->ptr + i * n->page_size;
+
+		if (role == 1)
+			madvise(p, n->page_size, MADV_DONTNEED);
+		else
+			*(volatile char *)p = 1;
+	}
+	return NULL;
+}
+
+/*
+ * Migrate with the completeness retry done in the kernel per chunk, as a
+ * driver's fault handler does: one ioctl, with the interference running
+ * during all of it. A chunk zapped again after it was done is a later fault,
+ * not part of this one, so there is no final snapshot.
+ */
+/*
+ * How the buffer looks before a write migration: present and writable
+ * (written by the CPU), unpopulated (never written by the CPU), or COW
+ * shared after fork() with a child that runs through the migration.
+ */
+enum mof_init { MOF_PRESENT, MOF_UNPOPULATED, MOF_COW_SHARED };
+
+static int mof_kretry_ms(int fd, unsigned long cmd, size_t size,
+			 enum mof_init init, int nthreads,
+			 void *(*noise_fn)(void *), double *ms,
+			 unsigned long *retries, unsigned long *busy,
+			 unsigned long *gave_up, unsigned long *left,
+			 unsigned long *ro_own)
+{
+	unsigned long npages = size / sysconf(_SC_PAGESIZE);
+	struct mof_noise_thread threads[MOF_NOISE_THREADS_MAX];
+	struct mof_noise noise = { 0 };
+	struct hmm_buffer *buffer;
+	int started = 0, ret = -1;
+	int pipefd[2] = { -1, -1 };
+	pid_t child = -1;
+	unsigned long i;
+	double t0, t1;
+	int *ptr;
+
+	buffer = hmm_buffer_alloc(size, size, PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	if (!buffer)
+		return -1;
+	if (madvise(buffer->ptr, size, MADV_NOHUGEPAGE))
+		goto out;
+	if (init != MOF_UNPOPULATED)
+		for (i = 0, ptr = buffer->ptr; i < size / sizeof(*ptr); ++i)
+			ptr[i] = i;
+	if (init == MOF_COW_SHARED) {
+		/* The child keeps every page COW shared until told to exit */
+		if (pipe(pipefd))
+			goto out;
+		child = fork();
+		if (child < 0)
+			goto out;
+		if (child == 0) {
+			char c;
+
+			close(pipefd[1]);
+			while (read(pipefd[0], &c, 1) < 0 && errno == EINTR)
+				;
+			_exit(0);
+		}
+		close(pipefd[0]);
+		pipefd[0] = -1;
+	}
+
+	noise.ptr = buffer->ptr;
+	noise.npages = npages;
+	noise.page_size = sysconf(_SC_PAGESIZE);
+	for (started = 0; started < nthreads; started++) {
+		threads[started].n = &noise;
+		threads[started].seed = started + 1;
+		if (pthread_create(&threads[started].thread, NULL,
+				   noise_fn, &threads[started])) {
+			mof_noise_stop(&noise, threads, started);
+			goto out;
+		}
+	}
+
+	t0 = mof_now_ms();
+	for (i = 0; i < 10; i++) {
+		ret = hmm_dmirror_cmd(fd, cmd, buffer, npages);
+		if (ret != -EBUSY && ret != -EAGAIN)
+			break;
+	}
+	t1 = mof_now_ms();
+	mof_noise_stop(&noise, threads, started);
+	*ms = t1 - t0;
+	/* Chunks redone; -EBUSY retries inside the kernel in the upper half */
+	*retries = buffer->faults & 0xffffffffUL;
+	*busy = buffer->faults >> 32;
+	*gave_up = buffer->cpages;
+	/* Why rounds weren't done, in entries (benchmark stats ioctl) */
+	if (!ret) {
+		ret = hmm_dmirror_cmd(fd, HMM_DMIRROR_BENCH_STATS, buffer, 1);
+		*left = buffer->cpages;
+		*ro_own = buffer->faults;
+	}
+out:
+	if (pipefd[0] >= 0)
+		close(pipefd[0]);
+	if (pipefd[1] >= 0)
+		close(pipefd[1]);	/* the child exits */
+	if (child > 0)
+		waitpid(child, NULL, 0);
+	hmm_buffer_free(buffer);
+	return ret;
+}
+
+/*
+ * One table: at each size, the two sequences of the cover letter and the one
+ * walk way, each under one mmap lock hold. Sequence 1 faults, then migrates.
+ * Sequence 2 migrates, and if anything is left, faults and migrates again.
+ * Each checks that the whole chunk is on the device and writable, and the
+ * chunk is redone until it is. Median (min) of iterations, chunks redone
+ * (median), -EBUSY retries inside a way (median; each redoes the chunk,
+ * unseen by the done check), chunks given up after 100 tries (all
+ * iterations), why rounds weren't done in entries (all iterations): left by
+ * the walk (not migrated, not on the device) or this device's own page
+ * read-only (never faulted by hmm_range_fault()), and how much less time the
+ * MOF took.
+ */
+static int mof_kretry_table(int fd, enum mof_init init, int nthreads,
+			    void *(*noise_fn)(void *), const char *title)
+{
+	enum { WAYS = 3, ITERATIONS = 15 };
+	static const size_t sizes_mb[] = { 16, 64, 256 };
+	static const unsigned long cmds[WAYS] = {
+		HMM_DMIRROR_MIGRATE_SEQ1_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_SEQ2_WRITE_TO_DEV,
+		HMM_DMIRROR_MIGRATE_ON_FAULT_WRITE_TO_DEV,
+	};
+	static const char * const names[WAYS] = {
+		"seq 1: fault, migrate",
+		"seq 2: migrate, fault, migrate",
+		"MOF",
+	};
+	double t[WAYS][ITERATIONS], rd[WAYS][ITERATIONS], eb[WAYS][ITERATIONS];
+	double med[WAYS];
+	unsigned long r, b, g, lf = 0, ro = 0;
+	unsigned long gave_up[WAYS], left[WAYS], ro_own[WAYS];
+	unsigned int s, i, k;
+
+	printf("\n%s\n", title);
+	printf("  size   | way                            |   ms   (min)    | redone | -EBUSY | given up |   left | RO own | MOF\n");
+	printf("----------------------------------------------------------------------------------------------------------------------\n");
+	for (s = 0; s < ARRAY_SIZE(sizes_mb); s++) {
+		size_t size = sizes_mb[s] << 20;
+
+		memset(gave_up, 0, sizeof(gave_up));
+		memset(left, 0, sizeof(left));
+		memset(ro_own, 0, sizeof(ro_own));
+		for (i = 0; i < ITERATIONS; i++) {
+			/* Rotate the order so none always runs first */
+			for (k = 0; k < WAYS; k++) {
+				unsigned int w = (i + k) % WAYS;
+
+				if (mof_kretry_ms(fd, cmds[w], size, init,
+						  nthreads,
+						  noise_fn, &t[w][i], &r, &b, &g,
+						  &lf, &ro))
+					return -1;
+				left[w] += lf;
+				ro_own[w] += ro;
+				rd[w][i] = r;
+				eb[w][i] = b;
+				gave_up[w] += g;
+			}
+		}
+		for (k = 0; k < WAYS; k++)
+			med[k] = mof_median(t[k], ITERATIONS);
+		for (k = 0; k < WAYS; k++) {
+			if (k == 0)
+				printf(" %4zu MB ", sizes_mb[s]);
+			else
+				printf("         ");
+			printf("| %-30s | %7.2f (%7.2f) | %6.0f | %6.0f | %8lu | %6lu | %6lu |",
+			       names[k], med[k], t[k][0],
+			       mof_median(rd[k], ITERATIONS),
+			       mof_median(eb[k], ITERATIONS), gave_up[k],
+			       left[k], ro_own[k]);
+			if (k < WAYS - 1)
+				printf(" %+5.1f%%\n",
+				       (med[k] - med[WAYS - 1]) / med[k] * 100.0);
+			else
+				printf("\n");
+		}
+	}
+	return 0;
+}
+
+/* A device file migrating without data copy, chunks redone until complete */
+static int mof_bench_fd(int device_number, size_t page_size)
+{
+	struct hmm_buffer *flags_buf;
+	int fd, ret;
+
+	fd = hmm_open(device_number);
+	if (fd < 0)
+		return fd;
+	flags_buf = hmm_buffer_alloc(page_size, page_size,
+				     PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1);
+	if (!flags_buf) {
+		close(fd);
+		return -1;
+	}
+	ret = hmm_dmirror_cmd(fd, HMM_DMIRROR_FLAGS, flags_buf,
+			      HMM_DMIRROR_FLAG_BENCH_NOCOPY |
+			      HMM_DMIRROR_FLAG_BENCH_RETRY);
+	hmm_buffer_free(flags_buf);
+	if (ret) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/*
+ * Present, writable pages: written by the CPU, nothing else running, so only
+ * the walks differ. Sequence 1 must be slower here; if not, the benchmark
+ * itself is off.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_present, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of present, writable pages (written by the\n");
+	printf("CPU, nothing else running; no data copy, chunks redone until\n");
+	printf("complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 0, NULL,
+				   "present, writable pages"), 0);
+	close(fd);
+}
+
+/*
+ * Unpopulated memory: never written by the CPU, written first by the device
+ * (an output buffer). MOF and sequence 2 collect the empty
+ * entries as holes; sequence 1 (fault first) allocates and zeroes a page for
+ * each, then migrates it away.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_unpopulated, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of unpopulated memory (never written by the\n");
+	printf("CPU; no data copy, chunks redone until complete, median (min)\n");
+	printf("of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_UNPOPULATED, 0, NULL,
+				   "unpopulated memory"), 0);
+	close(fd);
+}
+
+/*
+ * COW shared after fork(): the buffer is written, then a child forks and runs
+ * through the migration, keeping every page COW shared. A write migration has
+ * to break the sharing: MOF faults and collects in one walk,
+ * sequence 1 faults first; sequence 2 collects the read-only pages, has to
+ * leave them, and faults and migrates again.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_cow_shared, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of pages COW shared after fork() (the child\n");
+	printf("still running; no data copy, chunks redone until complete,\n");
+	printf("median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_COW_SHARED, 0, NULL,
+				   "COW shared after fork()"), 0);
+	close(fd);
+}
+
+/*
+ * Concurrent fork(): another thread keeps forking short lived children while
+ * the buffer is migrated for write. Each fork write protects the whole range,
+ * and the pages stay read-only after the child exits until written.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_concurrent_fork, 1200)
+{
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of present pages with concurrent fork() (another\n");
+	printf("thread keeps forking short lived children; no data copy, chunks\n");
+	printf("redone until complete, median (min) of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 1, mof_fork_fn,
+				   "concurrent fork(), 1 thread"), 0);
+	close(fd);
+}
+
+/*
+ * Concurrent unmap and write: other threads keep doing MADV_DONTNEED on a
+ * random page of the buffer and writing it again while it is migrated.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_concurrent_unmap, 1200)
+{
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	/* Don't oversubscribe: the migrating thread needs a CPU too */
+	int many = ncpu - 1 < MOF_NOISE_THREADS_MAX ? ncpu - 1 :
+		   MOF_NOISE_THREADS_MAX;
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	printf("\nWrite migration of present pages with concurrent unmap and write\n");
+	printf("(threads MADV_DONTNEED a random page and write it; no data copy,\n");
+	printf("chunks redone until complete, median (min) of 15; %ld CPUs)\n",
+	       ncpu);
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 1, mof_unmap_fn,
+				   "concurrent unmap and write, 1 thread"), 0);
+	if (many > 1) {
+		char title[48];
+
+		snprintf(title, sizeof(title),
+			 "concurrent unmap and write, %d threads", many);
+		ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, many, mof_unmap_fn,
+					   title), 0);
+	}
+	close(fd);
+}
+
+/*
+ * Busy system: while the buffer is migrated for write, one thread keeps
+ * forking, one keeps unmapping random pages and one keeps writing random
+ * pages, so the range holds read-only, empty and present pages at once.
+ */
+TEST_F_TIMEOUT(hmm, benchmark_migrate_on_fault_busy, 1200)
+{
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int fd = mof_bench_fd(variant->device_number, self->page_size);
+
+	ASSERT_GE(fd, 0);
+	if (ncpu < 4)
+		printf("\n(only %ld CPUs: the three threads share them)\n", ncpu);
+	printf("\nWrite migration of present pages on a busy system (one thread\n");
+	printf("forks, one does MADV_DONTNEED on random pages, one writes random\n");
+	printf("pages; no data copy, chunks redone until complete, median (min)\n");
+	printf("of 15)\n");
+	ASSERT_EQ(mof_kretry_table(fd, MOF_PRESENT, 3, mof_busy_fn,
+				   "busy system, 3 threads"), 0);
+	close(fd);
+}
+
 /*
  * Benchmark THP migration with different buffer sizes
  */
