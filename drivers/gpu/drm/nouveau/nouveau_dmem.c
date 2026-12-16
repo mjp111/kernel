@@ -446,8 +446,22 @@ static vm_fault_t nouveau_dmem_migrate_to_ram(struct vm_fault *vmf)
 	mutex_unlock(&drm->ttm.chan_lock);
 	if (fret)
 		nouveau_fence_unref(&fence);
-	if (!fret)
-		fret = nouveau_dmem_fence_poll(&fence);
+	if (!fret) {
+		unsigned long t0 = jiffies;
+
+		/*
+		 * TEST ONLY: the interrupt-driven wait instead of polling,
+		 * to see whether the read-back misses its completion without
+		 * migrate on fault.
+		 */
+		fret = nouveau_fence_wait(fence, true, false);
+		if (!fret && dma_fence_get_status(&fence->base) < 0)
+			fret = -EIO;
+		nouveau_fence_unref(&fence);
+		if (fret || time_after(jiffies, t0 + HZ))
+			NV_ERROR(drm, "TEST irqwait: read-back fence %d after %u ms\n",
+				 fret, jiffies_to_msecs(jiffies - t0));
+	}
 	if (fret) {
 		/* finalize restores the device private pte, data intact */
 		nouveau_dmem_migrate_abort(drm, &args);
