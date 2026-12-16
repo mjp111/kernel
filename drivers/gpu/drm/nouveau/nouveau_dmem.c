@@ -217,7 +217,7 @@ static void nouveau_dmem_fence_done(struct nouveau_fence **fence)
  * Returns 0 on completion, -EBUSY on timeout, -EIO if the fence signaled
  * with an error. Consumes the fence reference.
  */
-static int nouveau_dmem_fence_poll(struct nouveau_fence **fence)
+static int __maybe_unused nouveau_dmem_fence_poll(struct nouveau_fence **fence)
 {
 	int ret = 0;
 
@@ -1396,8 +1396,18 @@ nouveau_dmem_migrate_fault(struct nouveau_drm *drm, struct nouveau_svmm *svmm,
 		 * Fine for this experimental opt-in; batching and asynchronous
 		 * completion are left for later.
 		 */
-		if (migrated && !fret)
-			fret = nouveau_dmem_fence_poll(&fence);
+		if (migrated && !fret) {
+			unsigned long t0 = jiffies;
+
+			/* TEST ONLY: interrupt-driven wait, see migrate_to_ram() */
+			fret = nouveau_fence_wait(fence, true, false);
+			if (!fret && dma_fence_get_status(&fence->base) < 0)
+				fret = -EIO;
+			nouveau_fence_unref(&fence);
+			if (fret || time_after(jiffies, t0 + HZ))
+				NV_ERROR(drm, "TEST irqwait: migrate fence %d after %u ms\n",
+					 fret, jiffies_to_msecs(jiffies - t0));
+		}
 
 		/*
 		 * Once the copy is confirmed, drop its DMA mappings before a
