@@ -409,10 +409,14 @@ out_free:
 	return ret;
 }
 
+/* TEST ONLY: fault buffer accounting for the replay question */
+static atomic64_t test_batches, test_entries, test_groups, test_replays;
+
 /* Issue fault replay for GPU to retry accesses that faulted previously. */
 void
 nouveau_svm_fault_replay(struct nouveau_svm *svm)
 {
+	atomic64_inc(&test_replays);
 	SVM_DBG(svm, "replay");
 	WARN_ON(nvif_object_mthd(&svm->drm->client.vmm.vmm.object,
 				 GP100_VMM_VN_FAULT_REPLAY,
@@ -799,6 +803,8 @@ nouveau_svm_fault(struct work_struct *work)
 	u64 inst, start, limit;
 	int fi, fn;
 	int replay = 0, atomic = 0, ret;
+	int test_nr = 0, test_groups_here = 0;
+	s64 test_r0 = 0;
 
 	/* Parse available fault buffer entries into a cache, and update
 	 * the GET pointer so HW can reuse the entries.
@@ -820,6 +826,8 @@ nouveau_svm_fault(struct work_struct *work)
 	}
 	nvif_wr32(device, buffer->getaddr, buffer->get);
 	SVM_DBG(svm, "%d fault(s) pending", buffer->fault_nr);
+	test_nr = buffer->fault_nr;
+	test_r0 = atomic64_read(&test_replays);
 
 	/* Sort parsed faults by instance pointer to prevent unnecessary
 	 * instance to SVMM translations, followed by address and access
@@ -853,6 +861,7 @@ nouveau_svm_fault(struct work_struct *work)
 		struct svm_notifier notifier;
 		struct mm_struct *mm;
 
+		test_groups_here++;
 		/* Cancel any faults from non-SVM channels. */
 		if (!(svmm = buffer->fault[fi]->svmm)) {
 			nouveau_svm_fault_cancel_fault(svm, buffer->fault[fi]);
@@ -973,6 +982,15 @@ nouveau_svm_fault(struct work_struct *work)
 	/* Issue fault replay to the GPU. */
 	if (replay)
 		nouveau_svm_fault_replay(svm);
+
+	atomic64_inc(&test_batches);
+	atomic64_add(test_nr, &test_entries);
+	atomic64_add(test_groups_here, &test_groups);
+	pr_info("TEST faultcount: batch entries=%d groups=%d replays=%lld | total batches=%lld entries=%lld groups=%lld replays=%lld\n",
+		test_nr, test_groups_here,
+		atomic64_read(&test_replays) - test_r0,
+		atomic64_read(&test_batches), atomic64_read(&test_entries),
+		atomic64_read(&test_groups), atomic64_read(&test_replays));
 }
 
 static int
